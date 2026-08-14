@@ -1,8 +1,15 @@
-﻿#ifdef MSIX
+﻿// 参照する定義済マクロ
+//	_WIN32 : Windows (x86,x64,arm,arm64) で定義される
+//	__ANDROID__ : AndroidStudio ndk で定義される
+// 指定すべきマクロ
+//	MSIX : Microsoft Store アプリとしてビルドする
+//	USE_SSL : https を使う
+
+#ifdef MSIX
 #define BOOST_BEAST_USE_WIN32_FILE 0
 #endif
 
-#ifdef _WINDOWS
+#ifdef _WIN32
 	#ifndef WIN32_LEAN_AND_MEAN
 	#define WIN32_LEAN_AND_MEAN
 	#endif
@@ -48,18 +55,39 @@
 #endif
 #include <boost/format.hpp>
 #include <boost/nowide/convert.hpp>
-#ifndef MSIX
+
+#if !defined(MSIX) && !defined(__ANDROID__)
 	#include <boost/process/v2/popen.hpp>
 	#include <boost/process/v2/environment.hpp>
 	#include <boost/process/v2/start_dir.hpp>
 #endif
 
 #include "json.hpp"
-#include "tray.hpp"
+#if !defined(__ANDROID__)
+	#include "tray.hpp"
+#endif
 
-#ifdef _WINDOWS
+#ifdef _WIN32
+	#pragma comment(lib,"ntdll.lib")
 	#pragma comment(lib,"RuntimeObject.lib")
 	#pragma comment(lib,"WindowsApp.lib")
+#endif
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
+static AAssetManager* aasset_mgr = nullptr;
+std::string asset_read( AAssetManager* mgr, const std::string& top, const std::string& file_name ) {
+	std::string f = top+file_name;
+	AAsset* asset = AAssetManager_open(mgr,f.c_str(),AASSET_MODE_BUFFER);
+	if (!asset) return "";
+	off_t length = AAsset_getLength(asset);
+	std::string content(length,'\0');
+	AAsset_read(asset,&content[0],length);
+	AAsset_close(asset);
+	return content;
+}
 #endif
 
 #ifndef USE_SSL
@@ -72,23 +100,20 @@ namespace beast = boost::beast;
 namespace asio = boost::asio;
 
 static nlohmann::json m_cfg;
-static std::string m_version = "build 2026-07-11";
+static std::string m_version = "build 2026-08-14";
 static std::string m_hostname_local = "";
 static std::string m_logfile = "tekuteku-note.log";
 static std::string m_local_folder = ".";
 static std::string m_server_name = "tekuteku-note";
 static std::string m_magic;
 static std::mutex m_mutex_log;
-static int debug_async_accept = 0;
-static int debug_async_read = 0;
-static int debug_write = 0;
 static int debug_write_full = 0;
 static int debug_whiteboard_update = 0;
 
 std::string k_date_time( int days_off = 0 ) {
 	std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 	tm l;
-	#ifdef _WINDOWS
+	#ifdef _WIN32
 	localtime_s(&l,&t);
 	if ( days_off != 0 ) {
 		l.tm_mday -= days_off;
@@ -127,20 +152,17 @@ void truncate_log() {
 }
 
 bool log( const std::string& message, bool truncate = false ) {
+	std::lock_guard<std::mutex> lock(m_mutex_log);
 	std::ios_base::openmode mode = ( truncate ? std::ios_base::trunc : std::ios_base::app );
 	std::ofstream out(m_logfile,mode);
-	if (!out) return false;
-	out << k_date_time() << " " << message << "\n";
+	if (out) { out << k_date_time() << " " << message << "\n"; }
+	#ifdef __ANDROID__
+		__android_log_print(ANDROID_LOG_ERROR,"tekuteku-note","%s",message.c_str());
+	#endif
 	return true;
 }
 
-bool log( const boost::format& fmt, bool truncate = false ) {
-	std::ios_base::openmode mode = ( truncate ? std::ios_base::trunc : std::ios_base::app );
-	std::ofstream out(m_logfile,mode);
-	if (!out) return false;
-	out << k_date_time() << " " << fmt.str() << "\n";
-	return true;
-}
+bool log( const boost::format& fmt, bool truncate = false ) { return log(fmt.str(),truncate); }
 
 struct address_ipv4_t {
 	address_ipv4_t() : c(0){};
@@ -183,7 +205,7 @@ struct network_t {
 
 bool enum_network( std::vector<network_t>& result, std::string& hostname_local ) {
 	result.clear();
-	#ifdef _WINDOWS
+	#ifdef _WIN32
 	address_ipv4_t loopback(127,0,0,1);
 	auto l = winrt::Windows::Networking::Connectivity::NetworkInformation::GetHostNames();
 	for (const winrt::Windows::Networking::HostName& c : l) {
@@ -264,6 +286,22 @@ int whiteboard_updated_index = 0;
 bool whiteboard_updated = false;
 bool network_changed = false;
 
+class cancellation_manager_t {
+	std::vector<std::shared_ptr<asio::cancellation_signal>> m_ll;
+	std::mutex m_mutex;
+public:
+	void push( std::shared_ptr<asio::cancellation_signal>& p ) {
+		std::lock_guard<std::mutex> lock(m_mutex);
+		m_ll.push_back(p);
+	}
+	void cancel() {
+		std::lock_guard<std::mutex> lock(m_mutex);
+		for (auto& p:m_ll) { p->emit(asio::cancellation_type::all); }
+		m_ll.clear();
+    }
+};
+cancellation_manager_t m_cancellation_mgr;
+
 std::vector<std::string> split( const std::string& x ) {
 	std::vector<std::string> l;
 	std::stringstream ss(x);
@@ -299,6 +337,7 @@ public:
 	virtual ~request_broadcast_event_t() {};
 	void set_interval( int msec ) { m_interval = msec; };
 	void set() { m_count++; };
+	void clear() { m_count = 0; m_interval = 200; m_stop = false; };
 	void stop() { m_stop = true; set(); };
 	bool wait( asio::yield_context yield ) {
 		asio::steady_timer m_timer{yield.get_executor()};
@@ -383,7 +422,7 @@ void broadcast_status( asio::yield_context yield ) {
 				else x["whiteboard"] = j_whiteboard;
 				beast::flat_buffer b = copy_to_buffer(x.dump());
 				boost::system::error_code ec;
-				p_ws->async_write(b.data(),yield[ec]); debug_write++;
+				p_ws->async_write(b.data(),yield[ec]);
 				if (ec) log(boost::format("write error %s (%s)") % t.id % ec.message());
 			}
 			else log(boost::format("write skipped %s") % t.id);
@@ -407,18 +446,22 @@ void broadcast_status( asio::yield_context yield ) {
 					}
 					beast::flat_buffer b = copy_to_buffer(x.dump());
 					boost::system::error_code ec;
-					p_ws->async_write(b.data(),yield[ec]); debug_write++;
+					p_ws->async_write(b.data(),yield[ec]);
 					if (ec) log(boost::format("error notify network change to %s (%s)") % info.id % ec.message());
 				}
 			}
 		}
 		#endif
 	}
+	log("broadcast_status terminated");
 }
 
 void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yield_context yield ) {
 	taker_info_t info;
 	try {
+		auto p_cancel = std::make_shared<asio::cancellation_signal>();
+		m_cancellation_mgr.push(p_cancel);
+
 		boost::system::error_code ec;
 		auto ep = beast::get_lowest_layer(*p_ws).socket().remote_endpoint(ec);
 		info.id = ( boost::format("%s:%d") % ep.address().to_string() % ep.port() ).str();
@@ -453,7 +496,7 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 		#endif
 
 		beast::flat_buffer b = copy_to_buffer(r.dump());
-		p_ws->async_write(b.data(),yield[ec]); debug_write++;	// m_takers 未登録なので broadcast_status とは干渉しない。
+		p_ws->async_write(b.data(),yield[ec]); // m_takers 未登録なので broadcast_status とは干渉しない。
 		m_takers[p_ws] = info;
 		request_broadcast.set();
 		log(boost::format("session start %s total=%d") % info.id % m_takers.size());
@@ -461,14 +504,14 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 		for (;;) {
 			taker_info_t& info = m_takers[p_ws];
 			beast::flat_buffer buffer;
-			p_ws->async_read(buffer,yield[ec]); debug_async_read++;
+			p_ws->async_read(buffer,asio::bind_cancellation_slot(p_cancel->slot(),yield[ec]));
 			if ( ec == beast::websocket::error::closed ) {
 				log(boost::format("read close %s") % info.id);
 				break;
 			}
 			// SSL 接続で ec == asio::ssl::error::stream_truncated を除外した為に無限ループになったと推測。
 			if (ec) {
-				log(boost::format("read error %s (%s)") % info.id % ec.message());
+				log(boost::format("read %s/%s") % info.id % ec.message());
 				break;
 			}
 			std::string s = beast::buffers_to_string(buffer.data());
@@ -659,15 +702,18 @@ bool is_accessible( const std::string& f, bool is_local ) {
 	if ( f == "/index.html" ) return true;
 	if ( f == "/tekuteku.ico" ) return true;
 	if ( f == "/emoji-smile.svg" ) return true;
+	if ( f.substr(0,6) == "/tools" ) return true;
 	if ( f == "/pi.html" ) return true;
 	if ( f == "/pi-control.sh" ) return true;
 	if ( f == "/ssl-keys/tekuteku-pi.crt" ) return true;
-	if ( f.substr(0,6) == "/tools" ) return true;
-	if ( is_local && f == "/mk-config.html" ) return true;
+	if ( f == "/mk-config.html" ) return true;
 	return false;
 }
 
 void exec_http_session( tcp_stream_t& stream, asio::yield_context yield ) {
+	auto p_cancel = std::make_shared<asio::cancellation_signal>();
+	m_cancellation_mgr.push(p_cancel);
+
 	beast::error_code ec;
 	asio::ip::tcp::socket& socket = beast::get_lowest_layer(stream).socket();
 	asio::ip::tcp::socket::endpoint_type ep = socket.remote_endpoint(ec);
@@ -692,7 +738,7 @@ void exec_http_session( tcp_stream_t& stream, asio::yield_context yield ) {
 	auto internal_error = [&response]( const std::string& msg ){ return response(beast::http::status::internal_server_error,"internal_server_error\n"+msg); };
 	reply_t reply{stream,yield};
 
-	beast::http::async_read(stream,buffer,req,yield[ec]);
+	beast::http::async_read(stream,buffer,req,asio::bind_cancellation_slot(p_cancel->slot(),yield[ec]));
 	if ( ec == beast::http::error::end_of_stream ) {
 		socket.shutdown(asio::ip::tcp::socket::shutdown_send,ec);
 		return;
@@ -707,8 +753,9 @@ void exec_http_session( tcp_stream_t& stream, asio::yield_context yield ) {
 		auto p_ws = std::make_shared<websocket_stream_t>(std::move(stream));
 		beast::websocket::stream_base::timeout opt{std::chrono::seconds(5),std::chrono::seconds(30),true};
 		p_ws->set_option(opt);
-		p_ws->async_accept(req,yield); debug_async_accept++;
-		asio::spawn(beast::get_lowest_layer(*p_ws).socket().get_executor(),std::bind(exec_websocket_session,p_ws,std::placeholders::_1));
+		p_ws->async_accept(req,asio::bind_cancellation_slot(p_cancel->slot(),yield[ec]));
+		if (ec) return;
+		asio::spawn(beast::get_lowest_layer(*p_ws).socket().get_executor(),std::bind(exec_websocket_session,p_ws,std::placeholders::_1),asio::detached);
 		return;
 	}
 
@@ -719,7 +766,7 @@ void exec_http_session( tcp_stream_t& stream, asio::yield_context yield ) {
 	}
 
 	if ( t.path_ex() == "sh" ) {
-		#ifdef MSIX
+		#if defined(MSIX) || defined(__ANDROID__)
 		return reply(not_found(t.path()));
 		#else
 		beast::http::response<beast::http::string_body> res{beast::http::status::ok,req.version()};
@@ -750,24 +797,34 @@ void exec_http_session( tcp_stream_t& stream, asio::yield_context yield ) {
 		#endif
 	}
 	else {
-		beast::http::response<beast::http::file_body> res{beast::http::status::ok,req.version()};
+		std::string body;
+		#ifndef __ANDROID__
+		std::ifstream f("."+t.path());
+		if (f) {
+			body.append(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());
+			f.close();
+		}
+		#else
+		body = asset_read(aasset_mgr,"www",t.path());
+		#endif
+		beast::http::response<beast::http::string_body> res{
+			body.empty() ? beast::http::status::not_found : beast::http::status::ok, 
+			req.version() 
+		};
 		res.set(beast::http::field::server,m_server_name);
-//		res.set("Permissions-Policy","on-device-speech-recognition=(self)");
-		res.keep_alive(req.keep_alive());
-		std::string file_path = "." + t.path();
-		res.body().open(file_path.c_str(),beast::file_mode::scan,ec);
-		if ( ec == boost::system::errc::no_such_file_or_directory ) return reply(not_found(t.path()));
-		if (ec) return reply(internal_error(t.path()+'/'+ec.message()));
 		res.set(beast::http::field::content_type,mime_type(t.path_ex()));
-		res.content_length(res.body().size());
-		if ( req.method() == beast::http::verb::get ) return reply(std::move(res));
-		beast::http::response<beast::http::empty_body> res_x{res};
-		return reply(std::move(res_x));
+		res.keep_alive(req.keep_alive());
+		res.content_length(body.size());
+		if ( req.method() == beast::http::verb::get ) { res.body() = body; }
+		return reply(std::move(res));
 	}
 }
 
 #ifdef USE_SSL
 void exec_listen( asio::io_context& ioc, asio::ssl::context& ctx, asio::ip::tcp::endpoint endpoint, asio::yield_context yield ) {
+	auto p_cancel = std::make_shared<asio::cancellation_signal>();
+	m_cancellation_mgr.push(p_cancel);
+
 	boost::system::error_code ec;
 	asio::ip::tcp::acceptor acceptor(ioc);
 	acceptor.open(endpoint.protocol());
@@ -777,37 +834,59 @@ void exec_listen( asio::io_context& ioc, asio::ssl::context& ctx, asio::ip::tcp:
 	acceptor.listen(asio::socket_base::max_listen_connections);
 	for (;;) {
 		socket_t socket(ioc);
-		acceptor.async_accept(socket,yield[ec]);
-		if (!ec) { asio::spawn(ioc,std::bind(&exec_http_session,tcp_stream_t(std::move(socket),ctx),std::placeholders::_1),asio::detached); }
+		acceptor.async_accept(socket,asio::bind_cancellation_slot(p_cancel->slot(),yield[ec]));
+		if (ec) {
+			log(boost::format("async_accept -> %s") % ec.message());
+			break;
+        }
+		asio::spawn(ioc,std::bind(&exec_http_session,tcp_stream_t(std::move(socket),ctx),std::placeholders::_1),asio::detached);
 	}
+	log("exec_listen terminated");
 }
 #else
 void exec_listen( asio::io_context& ioc, asio::ip::tcp::endpoint endpoint, asio::yield_context yield ) {
+	auto p_cancel = std::make_shared<asio::cancellation_signal>();
+	m_cancellation_mgr.push(p_cancel);
+
 	boost::system::error_code ec;
 	asio::ip::tcp::acceptor acceptor(ioc);
 	acceptor.open(endpoint.protocol());
 	acceptor.set_option(asio::socket_base::reuse_address(true));
 	acceptor.bind(endpoint,ec);
-	if (ec) { log(boost::format("exec_listen bind error %s") % ec.message()); }
+	if (ec) { log(boost::format("exec_listen bind error %s") % ec.message()); return; }
 	acceptor.listen(asio::socket_base::max_listen_connections);
 	for (;;) {
 		socket_t socket(ioc);
-		acceptor.async_accept(socket,yield[ec]);
-		if (!ec) { asio::spawn(ioc,std::bind(&exec_http_session,tcp_stream_t(std::move(socket)),std::placeholders::_1)); }
+		acceptor.async_accept(socket,asio::bind_cancellation_slot(p_cancel->slot(),yield[ec]));
+		if (ec) {
+			log(boost::format("async_accept -> %s") % ec.message());
+			break;
+        }
+		asio::spawn(ioc,std::bind(&exec_http_session,tcp_stream_t(std::move(socket)),std::placeholders::_1),asio::detached);
 	}
+	log("exec_listen terminated");
 }
 #endif
 
 void terminate_server() {
 	request_broadcast.stop();
-	ioc_x.stop(); thread_x.join();
 	if (true) log_whiteboard();
-	log(boost::format("debug_async_accept = %d") % debug_async_accept);
-	log(boost::format("debug_async_read = %d") % debug_async_read);
-	log(boost::format("debug_write = %d") % debug_write);
 	log(boost::format("debug_write_full = %d") % debug_write_full);
 	log(boost::format("debug_whiteboard_update = %d") % debug_whiteboard_update);
 	log("service stopped");
+
+	debug_write_full = 0;
+	debug_whiteboard_update = 0;
+	m_takers.clear();
+	m_whiteboard.clear();
+	m_port = DEFAULT_PORT;
+	m_servers.clear();
+	num_connected = 0;
+	whiteboard_updated_index = 0;
+	whiteboard_updated = false;
+	network_changed = false;
+	ioc_x.restart();
+	request_broadcast.clear();
 }
 
 std::string load_file_all( const std::string& fname ) {
@@ -849,27 +928,31 @@ void load_server_certificate( asio::ssl::context& ctx, const std::string& fname_
 #endif
 
 void check_network( asio::io_context& ioc, asio::yield_context yield ) {
+	auto p_cancel = std::make_shared<asio::cancellation_signal>();
+	m_cancellation_mgr.push(p_cancel);
 	boost::system::error_code ec;
 	asio::steady_timer timer{ioc};
 	while (true) {
 		timer.expires_after(asio::chrono::seconds(30));
-		timer.async_wait(yield[ec]);
+		timer.async_wait(asio::bind_cancellation_slot(p_cancel->slot(), yield[ec]));
+		if (ec) break;
 
 		std::vector<network_t> l;
 		if ( enum_network(l,m_hostname_local) == false ) throw std::runtime_error("enum_network");
 		if ( std::equal(l.begin(),l.end(),m_servers.begin(),m_servers.end(),[]( const network_t& a, const network_t& b ){ return a.address == b.address; }) == false ) {
 			m_servers.swap(l);
 			log("network changed");
-			if ( m_servers.empty() ) log("no network");
+			if (m_servers.empty()) log("no network");
 			std::for_each(m_servers.begin(),m_servers.end(),[](const network_t& net){ log(boost::format("server : %s/%s") % net.address.to_string() % net.mask.to_string()); });
 			network_changed = true;
 			request_broadcast.set();
 		}
 	}
+	log("check_network terminated");
 }
 
 void launch_browser() {
-	#ifdef _WINDOWS
+	#ifdef _WIN32
 	std::string m_host_url = (boost::format("http://localhost:%d") % m_port).str();
 	#ifdef MSIX
 	winrt::Windows::System::Launcher::LaunchUriAsync(winrt::Windows::Foundation::Uri(winrt::to_hstring(m_host_url))).get();
@@ -879,9 +962,25 @@ void launch_browser() {
 	#endif
 }
 
+#ifdef __ANDROID__
+void tekuteku_stop() {
+	request_broadcast.stop();
+	m_cancellation_mgr.cancel();
+}
+#endif
+
+#if !defined(__ANDROID__)
 int main( int argc, char** argv ) {
+#else
+int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_path ) {
+	if ( thread_x.joinable() ) { log("tekuteku_server already running. skipping."); return 0; }
+	if ( mgr == nullptr ) { log("aasset_mgr is nullptr"); return 1; }
+	m_port = port;
+	aasset_mgr = mgr;
+	if ( internal_storage_path != nullptr ) { m_local_folder = internal_storage_path; }
+#endif
 	try {
-		#ifdef _WINDOWS
+		#ifdef _WIN32
 		winrt::init_apartment();
 		#ifdef MSIX
 		// Microsoft Store で公開する ( msix ) 場合、起動フォルダを明示的に指定する。
@@ -897,6 +996,7 @@ int main( int argc, char** argv ) {
 		#endif
 		#endif
 
+		#if !defined(__ANDROID__)
 		std::string fname_config = (boost::format("%s/config.json") % m_local_folder).str();
 		argc--; argv++;
 		while ( argc != 0 ) {
@@ -915,6 +1015,20 @@ int main( int argc, char** argv ) {
 		else m_logfile = (boost::format("%s/tekuteku-note.log") % m_local_folder).str();
 		if ( m_cfg.contains("magic") ) m_magic = m_cfg["magic"].get<std::string>();
 		if ( m_cfg.contains("broadcast_interval") ) request_broadcast.set_interval(m_cfg["broadcast_interval"].get<int>());
+		#else
+		std::ifstream f(m_local_folder+"/config.json");
+		if (f.is_open()) {
+			m_cfg = nlohmann::json::parse(f);
+			f.close();
+		}
+		if ( m_cfg.contains("port") ) {
+			m_port = m_cfg["port"].get<int>();
+			m_logfile = (boost::format("%s/tekuteku-note-%04d.log") % m_local_folder % m_port).str();
+		}
+		else m_logfile = (boost::format("%s/tekuteku-note.log") % m_local_folder).str();
+		if ( m_cfg.contains("magic") ) m_magic = m_cfg["magic"].get<std::string>();
+		if ( m_cfg.contains("broadcast_interval") ) request_broadcast.set_interval(m_cfg["broadcast_interval"].get<int>());
+		#endif
 		truncate_log();
 		log(boost::format("local_folder = %s") % m_local_folder);
 
@@ -926,6 +1040,7 @@ int main( int argc, char** argv ) {
 		load_server_certificate(ctx,key,crt,chain,pwd);
 		#endif
 
+		#if !defined(__ANDROID__)
 		// 同一ポートでの多重起動禁止はトレーの存在確認で行う。
 		std::string tray_name = (boost::format("tekuteku-note-%04d") % m_port).str().c_str();
 		if ( tray_exist(tray_name.c_str()) == 1 ) {
@@ -933,14 +1048,14 @@ int main( int argc, char** argv ) {
 			launch_browser();
 			return 0;
 		}
-		#ifdef _WINDOWS
-		#ifndef MSIX
+		#endif
+
+		#if defined(_WIN32) && !defined(MSIX)
 		std::vector<boost::process::v2::process> m_exec;
 		if ( m_cfg.contains("exec") ) { for (auto& a:m_cfg["exec"]) {
 			std::string exe = "./"+a.get<std::string>()+".exe";
 			m_exec.emplace_back(boost::process::v2::process(ioc_x,exe,{}));
 		}}
-		#endif
 		#endif
 
 		m_whiteboard.reserve(4096);
@@ -957,33 +1072,41 @@ int main( int argc, char** argv ) {
 				#endif
 				auto const ep = asio::ip::tcp::endpoint{asio::ip::make_address("0.0.0.0"),m_port};
 				#ifndef USE_SSL
-				asio::spawn(ioc_x,std::bind(&exec_listen,std::ref(ioc_x),ep,std::placeholders::_1));
+				asio::spawn(ioc_x,std::bind(&exec_listen,std::ref(ioc_x),ep,std::placeholders::_1),asio::detached);
 				#else
-				asio::spawn(ioc_x,std::bind(&exec_listen,std::ref(ioc_x),std::ref(ctx),ep,std::placeholders::_1));
+				asio::spawn(ioc_x,std::bind(&exec_listen,std::ref(ioc_x),std::ref(ctx),ep,std::placeholders::_1),asio::detached);
 				#endif
-				asio::spawn(ioc_x,std::bind(&broadcast_status,std::placeholders::_1));
-				asio::spawn(ioc_x,std::bind(&check_network,std::ref(ioc_x),std::placeholders::_1));
+				asio::spawn(ioc_x,std::bind(&broadcast_status,std::placeholders::_1),asio::detached);
+				asio::spawn(ioc_x,std::bind(&check_network,std::ref(ioc_x),std::placeholders::_1),asio::detached);
 				ioc_x.run();
 				m_takers.clear();
 			}
 			catch ( boost::system::system_error& e ) { log(boost::format("boost exception in thread_x : %s") % e.what()); }
+			log("thread_x stopped");
 		}));
 
+		#if !defined(__ANDROID__)
 		launch_browser();
-		if ( tray_init((boost::format("tekuteku-note-%04d") % m_port).str().c_str(),"tekuteku.ico",terminate_server) == 0 ) { while ( tray_loop(1) == 0 ) {} }
-		#ifdef _WINDOWS
-		#ifndef MSIX
+		if ( tray_init((boost::format("tekuteku-note-%04d") % m_port).str().c_str(),"tekuteku.ico",terminate_server) == 0 ) {
+			while ( tray_loop(1) == 0 ) {}
+			request_broadcast.stop();
+			m_cancellation_mgr.cancel();
+		}
+		#endif
+
+		#if defined(_WIN32) && !defined(MSIX)
 		if ( m_cfg.contains("exec") ) { for (auto& a : m_cfg["exec"]) SendMessage(FindWindow("TRAY",a.get<std::string>().c_str()),WM_CLOSE,0,0); }
 		for (auto& proc:m_exec) { proc.terminate(); }
 		#endif
-		#endif
 
+		if (thread_x.joinable()) thread_x.join();
+		terminate_server();
 		return 0;
 	}
 	catch ( boost::system::system_error& e ) { log(boost::format("boost exception : %s") % e.what()); }
 	catch ( std::exception& e ) { log(boost::format("exception : %s") % e.what()); }
 	catch ( ... ) { log("unknown exception"); }
-	#ifdef _WINDOWS
+	#ifdef _WIN32
 	MessageBoxW(NULL,L"エラーのため終了します。もう一度動かして下さい。",L"てくてくノートサーバ",MB_OK);
 	#endif
 	return 1;

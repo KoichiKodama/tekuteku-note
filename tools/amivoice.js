@@ -1,17 +1,7 @@
 // sample-rate = 16000 固定で down-sampling は行わない
 
 function amivoice_recorder() {
-	window.AudioContext = window.AudioContext || window.webkitAudioContext || window.mozAudioContext || window.msAudioContext;
-	navigator.getUserMedia = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia || navigator.msGetUserMedia;
-	navigator.mediaDevices = navigator.mediaDevices || ((navigator.getUserMedia) ? {
-		getUserMedia: function(c) {
-			return new Promise(
-				function(y, n) {
-					navigator.getUserMedia(c, y, n);
-				}
-			);
-		}
-	} : null);
+	window.AudioContext = window.AudioContext || window.webkitAudioContext;
 
 	// public オブジェクト
 	let recorder_ = {
@@ -23,7 +13,8 @@ function amivoice_recorder() {
 		resumeEnded: undefined,
 		recorded: undefined,
 		pauseStarted: undefined,
-		pauseEnded: undefined 
+		pauseEnded: undefined,
+		level_meter: undefined 
 	};
 
 	let state_ = -1;
@@ -45,20 +36,18 @@ function amivoice_recorder() {
 	// 各種変数の初期化
 	async function initialize_() {
 		// 録音関係の各種変数の初期化
-		audioContext_ = new AudioContext({sampleRate: recorder_.sampleRate});
+		audioContext_ = new AudioContext({sampleRate:recorder_.sampleRate});
 		await audioContext_.audioWorklet.addModule(URL.createObjectURL(new Blob([
-			"registerProcessor('audioWorkletProcessor', class extends AudioWorkletProcessor {",
-			"  constructor() {",
-			"    super()",
-			"  }",
-			"  process(inputs, outputs, parameters) {",
-			"    if (inputs.length > 0 && inputs[0].length > 0) {",
+			"registerProcessor('audioWorkletProcessor',class extends AudioWorkletProcessor{",
+			"  constructor(){ super() }",
+			"  process(inputs,outputs,parameters) {",
+			"    if (inputs.length>0 && inputs[0].length>0) {",
 			"      if (inputs[0].length === 2) {",
-			"        for (let j = 0; j < inputs[0][0].length; j++) {",
-			"          inputs[0][0][j] = (inputs[0][0][j] + inputs[0][1][j]) / 2",
+			"        for (let j=0;j<inputs[0][0].length;j++) {",
+			"          inputs[0][0][j] = (inputs[0][0][j]+inputs[0][1][j])/2",
 			"        }",
 			"      }",
-			"      this.port.postMessage(inputs[0][0], [inputs[0][0].buffer])",
+			"      this.port.postMessage(inputs[0][0],[inputs[0][0].buffer])",
 			"    }",
 			"    return true",
 			"  }",
@@ -66,17 +55,25 @@ function amivoice_recorder() {
 		], {type: 'application/javascript'})));
 		audioProcessor_ = new AudioWorkletNode(audioContext_,'audioWorkletProcessor');
 		audioProcessor_.bufferSize = 128;
+		audioProcessor_.num = 0;
 		audioProcessor_onaudioprocess_recorded_ = function(event) {
 			if ( state_ === 0 ) return; // for AudioWorklet
 			let audioData = event.data;
 			let pcmDataOffset = 1;
 			let pcmDataIndex = pcmDataOffset;
-			for (let audioDataIndex = 0; audioDataIndex < audioData.length; audioDataIndex++) {
-				let pcm = trim(audioData[audioDataIndex]*32768|0,-32768,32767); // 小数 (0.0～1.0) を 整数 (-32768～32767) に変換...
+			for (let i=0;i<audioData.length;i++) {
+				let pcm = trim(audioData[i]*32768|0,-32768,32767); // 小数 (0.0～1.0) を 整数 (-32768～32767) に変換する
 				pcmData_[pcmDataIndex++] = (pcm >> 8) & 0xFF;
 				pcmData_[pcmDataIndex++] = (pcm     ) & 0xFF;
 			}
 			recorder_.recorded?.(pcmData_.subarray(pcmDataOffset,pcmDataIndex));
+			if ( recorder_.level_meter !== undefined && audioProcessor_.num == 0 ) {
+				let pk = 0;
+				audioData.forEach((c)=>{ if ( c > pk ) pk = c; });
+				pk = ((pk*255)|0);
+				recorder_.level_meter(pk);
+			}
+			audioProcessor_.num = (audioProcessor_.num+1)%16; // 16k データで毎秒 7.8 回更新
 			if (state_ === 3) {
 				state_ = 4;
 				audioStream_.stopTracks(); audioStream_ = undefined;
@@ -85,27 +82,18 @@ function amivoice_recorder() {
 			}
 		};
 		pcmData_ = new Uint8Array(1+16+audioProcessor_.bufferSize*2);
-		reason_ = {code: 0, message: ""};
+		reason_ = {code:0, message:""};
 	}
 
 	// 録音の開始
 	async function resume_() {
 		if (state_ !== -1 && state_ !== 0) return false;
 		recorder_.resumeStarted?.();
-		if (!window.AudioContext) {
-			recorder_.pauseEnded?.({code: 2, message: "Unsupported AudioContext class"});
-			return true;
-		}
-		if (!navigator.mediaDevices) {
-			recorder_.pauseEnded?.({code: 2, message: "Unsupported MediaDevices class"});
-			return true;
-		}
 		if (state_ === 0 && recorder_.sampleRate !== audioSamplesPerSec_) {
 			audioStream_ = null;
 			audioProvider_ = null;
 			audioProcessor_ = null;
-			audioContext_.close();
-			audioContext_ = null;
+			audioContext_.close(); audioContext_ = null;
 			state_ = -1;
 		}
 		if (state_ === -1) {
@@ -124,12 +112,12 @@ function amivoice_recorder() {
 		reason_.code = 0;
 		reason_.message = "";
 		audioProcessor_.port.onmessage = audioProcessor_onaudioprocess_recorded_;
+
 		navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false},video: false})
 		.then(
 			function(audioStream) {
 				audioStream.stopTracks = function() {
-					let tracks = audioStream.getTracks();
-					for (let i=0;i<tracks.length;i++) { tracks[i].stop(); }
+					audioStream.getTracks().forEach((c)=>c.stop());
 					state_ = 0;
 					recorder_.pauseEnded?.(reason_);
 				};
@@ -175,7 +163,7 @@ function amivoice_parse(result) {
 	return json;
 }
 
-function create_amivoice() {
+function create_amivoice( level_meter = null ) {
 	let wrp_ = {
 		serverURL: "",
 		grammarFileNames: "",
@@ -243,6 +231,7 @@ function create_amivoice() {
 	let recorder_ = amivoice_recorder();
 
 	if (!recorder_) console.log("error no Recorder");
+	recorder_.level_meter = level_meter;
 
 	// 録音の開始処理が完了した時に呼び出されます。
 	recorder_.resumeEnded = function(codec) {

@@ -20,12 +20,29 @@
 	<div class="input-group m-2"><span class="input-group-text justify-content-end w-25">Google 翻訳</span><input type="text" id="google-translate" class="form-control" value=""/></div>
 	<div class="input-group m-2"><span class="input-group-text justify-content-end w-25">パスワード</span><input type="text" id="key" class="form-control" value="" maxlength="32"/></div>
 	<div class="input-group m-2 justify-content-end"><button class="btn btn-secondary" id="save">保存</button></div>
+
+	<div class="card m-2 mt-5"><div class="card-body">
+		<h5 class="card-title text-center">このデバイスの情報</h5>
+	</div></div>
+	<table class="table table-sm table-dark text-body" id="device-info"></table>
 </div>
 <script src='./tools/jquery-3.6.0.min.js'></script>
 <script src='./tools/bootstrap-5.3.0/js/bootstrap.bundle.min.js'></script>
 <script src='./tools/crypto.js'></script>
 <script type="text/javascript">
 'use strict';
+
+$('#device-info').append(`
+	<tr><td class="text-end px-2">window.navigator.userAgent</td><td>${window.navigator.userAgent}</td></tr>
+	<tr><td class="text-end px-2">screen.width</td><td>${screen.width}</td></tr>
+	<tr><td class="text-end px-2">screen.height</td><td>${screen.height}</td></tr>
+	<tr><td class="text-end px-2">screen.AvailWidth</td><td>${screen.availWidth}</td></tr>
+	<tr><td class="text-end px-2">screen.AvailHeight</td><td>${screen.availHeight}</td></tr>
+	<tr><td class="text-end px-2">document.documentElement.clientWidth</td><td>${document.documentElement.clientWidth}</td></tr>
+	<tr><td class="text-end px-2">document.documentElement.clientHeight</td><td>${document.documentElement.clientHeight}</td></tr>
+	<tr><td class="text-end px-2">window.devicePixelRatio</td><td>${window.devicePixelRatio}</td></tr>
+	<tr><td class="text-end px-2">window.navigator.maxTouchPoints</td><td>${window.navigator.maxTouchPoints}</td></tr>`);
+
 $('#save').click(async function(){
 	const key = $('#key').val().padStart(32,' ');
 	const amivoice = $('#amivoice').val();

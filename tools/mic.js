@@ -1,58 +1,74 @@
 class mic_monitor_t {
 	ui_element;
+	standalone;
 	context;
-	analyzer;
 	stream;
 	source;
+	analyzer;
 	data;
 	timer;
 	tooltip;
-	label = '未確認';
+	label;
 
-	constructor(s) {
-		this.ui_element = s;
+	static async get_device_label() {
+		let label = "";
+		let ctx = new AudioContext();
+		let stream = await navigator.mediaDevices.getUserMedia({audio:true,video:false,});
+		const device_id = stream.getAudioTracks()[0].getSettings().deviceId;
+		const l = await navigator.mediaDevices.enumerateDevices();
+		l.filter((device)=>( device.kind == 'audioinput' && device.deviceId == device_id )).forEach((device)=>{ label = device.label; });
+		stream.getTracks().forEach( track => track.stop() );
+		await ctx.close();
+		return label;
+	}
+
+	static async create(ui_element,label) {
+		if ( label !== undefined ) { label = await mic_monitor_t.get_device_label(); }
+		return new mic_monitor_t(ui_element,label);
+	}
+
+	constructor(ui_element,label) {
+		this.ui_element = ui_element;
+		this.label = label;
+		this.standalone = false;
 		this.timer = 0;
 	}
 
-	async init() {
-		this.context = new AudioContext();
-		this.analyzer = this.context.createAnalyser();
-//		this.stream = await navigator.mediaDevices.getUserMedia({audio:{deviceId:{exact:'default'}}}); // これでシステムデフォルトを選択できる。
-		this.stream = await navigator.mediaDevices.getUserMedia({audio:true,video:false,});
-		this.source = this.context.createMediaStreamSource(this.stream);
-		this.source.connect(this.analyzer);
-		this.data = new Uint8Array(this.analyzer.fftSize);
-		const device_id = this.stream.getAudioTracks()[0].getSettings().deviceId;
-		const l = await navigator.mediaDevices.enumerateDevices();
-		l.filter((device)=>( device.kind == 'audioinput' && device.deviceId == device_id )).forEach((device)=>{ this.label = device.label; });
-	}
+	set_level(l) { $(this.ui_element).css('--bs-btn-bg','rgb(0,'+l+',0)'); }
 
 	async start() {
-		if ( this.context == undefined ) await this.init(); // 多重起動の防止
-		if ( this.context.state === 'suspended' ) { this.context.resume(); }
-		this.timer = setInterval(()=>{
-			this.analyzer.getByteTimeDomainData(this.data);
-			const d = Array.from(this.data);
-			const pk = Math.min(255,4*d.reduce((acc,c)=>Math.max(acc,Math.abs(c-128)),0));
-			$(this.ui_element).css('--bs-btn-bg','rgb(0,'+pk+',0)'); // background-color ではなく --bs-btn-bg を使うと btn-outline-success が崩れない
-		},100);
+		if (this.standalone) {
+			this.context = new AudioContext({sampleRate:16000});
+			this.stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false},video:false,});
+			this.source = this.context.createMediaStreamSource(this.stream);
+			this.analyzer = this.context.createAnalyser();
+			this.source.connect(this.analyzer);
+			this.data = new Uint8Array(this.analyzer.fftSize);
+			if ( this.context.state === 'suspended' ) { this.context.resume(); }
+			this.timer = setInterval(()=>{
+				this.analyzer.getByteTimeDomainData(this.data);
+				const d = Array.from(this.data);
+				const pk = Math.min(255,4*d.reduce((acc,c)=>Math.max(acc,Math.abs(c-128)),0));
+				$(this.ui_element).css('--bs-btn-bg','rgb(0,'+pk+',0)'); // background-color ではなく --bs-btn-bg を使うと btn-outline-success が崩れない
+			},1000);
+		}
 		$(this.ui_element).attr({'data-bs-toggle':'tooltip','data-bs-placement':'top','title':this.label});
 		this.tooltip = new bootstrap.Tooltip($(this.ui_element)[0],{trigger:'hover'});
 	}
 
 	async stop() {
-		if ( this.timer != 0 ) {
+		if (this.tooltip) { this.tooltip.dispose(); this.tooltip = undefined; }
+		if (this.standalone) {
 			clearInterval(this.timer);
 			this.timer = 0;
+			this.stream.getTracks().forEach((c)=>c.stop());
+			this.stream = null;
 			this.source.disconnect();
-			this.stream.getTracks().forEach( track => track.stop() );
-			this.tooltip.dispose();
-			$(this.ui_element).removeAttr('data-bs-toggle data-bs-placement title').css('--bs-btn-bg','rgb(0,0,0)');
-		}
-		if ( this.context != undefined ) {
 			await this.context.close();
-			this.context = undefined;
+			this.context = null;
+			this.data = null;
 		}
+		$(this.ui_element).removeAttr('data-bs-toggle data-bs-placement title').css('--bs-btn-bg','rgb(0,0,0)');
 	}
 };
 
