@@ -2,7 +2,7 @@
 <html lang='ja'>
 <head>
 <meta charset="utf-8">
-<title>てくてくノート ver 2026-08-16</title>
+<title>てくてくノート ver 2026-08-21</title>
 <link href='./tools/bootstrap-5.3.0/css/bootstrap.min.css' rel='stylesheet'>
 <link rel='icon' href='./tekuteku.ico'>
 <meta name='viewport' content='width=device-width,initial-scale=1,shrink-to-fit=no,user-scalable=no'> <!-- user-scalable=no でスマホ入力での画面縮小を抑制できる -->
@@ -12,29 +12,29 @@
 <div class="container-fluid">
 <div class="row">
 <div class="col col-10">
-	<div id="host" class="w-100 px-3 py-2 m-2 rounded-2 text-truncate fs-taker"></div>
+	<div id="host" class="w-100 px-3 py-2 my-1 rounded-2 text-truncate fs-taker"></div>
 	<div class="bg-dark" style="height:1;" id="whiteboard-exclude"></div>
-	<div class="input-group m-2 align-items-start bg-dark" style="overflow-y:auto;height:40vh;" id="whiteboard-div">
+	<div class="input-group my-1 align-items-start bg-dark" style="overflow-y:auto;height:40vh;" id="whiteboard-div">
 		<table class="table table-sm table-dark table-borderless align-left" id="whiteboard-table" style="table-layout:fixed;word-wrap:break-word;overflow-wrap:break-word;"></table>
 	</div>
-	<table class="table table-sm table-bordered align-middle m-2 bg-secondary text-white fs-taker" id="table-takers"><tbody></tbody></table>
-	<div class="input-group m-2 taker"><textarea id="my-text" class="form-control fs-taker" rows="1" style="resize:none;" placeholder="ここでテキスト入力。'ENTER'で送信。'SHIFT+ENTER'で改行。'ESC'で全消去。"></textarea></div>
-	<div class="input-group m-2 taker-extra extra-div">
+	<table class="table table-sm table-bordered align-middle my-1 bg-secondary text-white fs-taker" id="table-takers"><tbody></tbody></table>
+	<div class="input-group my-1 taker"><textarea id="my-text" class="form-control fs-taker" rows="1" style="resize:none;" placeholder="ここでテキスト入力。'ENTER'で送信。'SHIFT+ENTER'で改行。'ESC'で全消去。"></textarea></div>
+	<div class="input-group my-1 taker-extra extra-div">
 		<textarea id="pre-roll" class="form-control fs-taker" style="height:10vh;overflow:auto;resize:vertical;" placeholder="'F1'でカーソル行を送信。ダブルクリックで入力欄にコピー。"></textarea>
 		<div id="special" class="form-control m-0 p-0 border-0"></div>
 	</div>
 </div>
 <div class="col col-2 taker-extra">
-	<div class="input-group m-2"><span class="input-group-text">F1</span><input type="text" id="key-1" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F2</span><input type="text" id="key-2" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F3</span><input type="text" id="key-3" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F4</span><input type="text" id="key-4" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F5</span><input type="text" id="key-5" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F6</span><input type="text" id="key-6" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F7</span><input type="text" id="key-7" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F8</span><input type="text" id="key-8" class="form-control" value=""/></div>
-	<div class="input-group m-2"><span class="input-group-text">F9</span><input type="text" id="key-9" class="form-control" value=""/></div>
-	<div class="input-group m-2">
+	<div class="input-group my-1"><span class="input-group-text">F1</span><input type="text" id="key-1" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F2</span><input type="text" id="key-2" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F3</span><input type="text" id="key-3" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F4</span><input type="text" id="key-4" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F5</span><input type="text" id="key-5" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F6</span><input type="text" id="key-6" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F7</span><input type="text" id="key-7" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F8</span><input type="text" id="key-8" class="form-control" value=""/></div>
+	<div class="input-group my-1"><span class="input-group-text">F9</span><input type="text" id="key-9" class="form-control" value=""/></div>
+	<div class="input-group my-1">
 		<div class="dropdown" id="shortcut">
 			<button type="button" class="btn btn-outline-secondary dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">短縮キー</button>
 			<ul class="dropdown-menu">
@@ -45,9 +45,9 @@
 		</div>
 	</div>
 	<div class="input-group">
-		<div class="btn-group ms-2 my-2"><button class="btn btn-outline-info" id="setup-processlocally">ローカル音声認識設定</button></div>
-		<div class="btn-group ms-2 my-2"><button class="btn btn-outline-warning" id="clear">テイクをクリア</button></div>
-		<div class="btn-group ms-2 my-2" id="etc"></div>
+		<div class="btn-group me-1 my-1"><button class="btn btn-outline-info" id="setup-processlocally">ローカル音声認識設定</button></div>
+		<div class="btn-group me-1 my-1"><button class="btn btn-outline-warning" id="clear">テイクをクリア</button></div>
+		<div class="btn-group me-1 my-1" id="etc"></div>
 	</div>
 </div>
 </div>
