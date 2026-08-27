@@ -23,7 +23,7 @@ class mic_monitor_t {
 	}
 
 	static async create(ui_element,label) {
-		if ( label !== undefined ) { label = await mic_monitor_t.get_device_label(); }
+		if ( label === undefined ) { label = await mic_monitor_t.get_device_label(); } // recognizer_android 対応
 		return new mic_monitor_t(ui_element,label);
 	}
 
@@ -53,11 +53,19 @@ class mic_monitor_t {
 			},1000);
 		}
 		$(this.ui_element).attr({'data-bs-toggle':'tooltip','data-bs-placement':'top','title':this.label});
-		this.tooltip = new bootstrap.Tooltip($(this.ui_element)[0],{trigger:'hover'});
+		this.tooltip = new bootstrap.Tooltip($(this.ui_element)[0],{trigger:'hover focus'});
+//		if ( this.toast === undefined ) {
+//			// mic_monitor_t 作成後、最初の start() だけ表示する。デフォルト動作で 5 秒で消える。
+//			const t = $(this.ui_element).get(0);
+//			$(t).find('.toast-body').text(this.label);
+//			this.toast = bootstrap.Toast.getOrCreateInstance(t);
+//			this.toast.show();
+//		}
 	}
 
 	async stop() {
 		if (this.tooltip) { this.tooltip.dispose(); this.tooltip = undefined; }
+//		if (this.toast) { this.toast.dispose(); this.toast = null; }
 		if (this.standalone) {
 			clearInterval(this.timer);
 			this.timer = 0;
@@ -69,6 +77,7 @@ class mic_monitor_t {
 			this.data = null;
 		}
 		$(this.ui_element).removeAttr('data-bs-toggle data-bs-placement title').css('--bs-btn-bg','rgb(0,0,0)');
+//		$(this.ui_element).css('--bs-btn-bg','rgb(0,0,0)');
 	}
 };
 
