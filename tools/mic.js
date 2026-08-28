@@ -12,29 +12,34 @@ class mic_monitor_t {
 
 	static async get_device_label() {
 		let label = "";
-		let ctx = new AudioContext();
-		let stream = await navigator.mediaDevices.getUserMedia({audio:true,video:false,});
-		const device_id = stream.getAudioTracks()[0].getSettings().deviceId;
-		const l = await navigator.mediaDevices.enumerateDevices();
-		l.filter((device)=>( device.kind == 'audioinput' && device.deviceId == device_id )).forEach((device)=>{ label = device.label; });
-		stream.getTracks().forEach( track => track.stop() );
-		await ctx.close();
+		if ( typeof NativeSpeech == 'undefined' ) {
+			let ctx = new AudioContext();
+			let stream = await navigator.mediaDevices.getUserMedia({audio:true,video:false,});
+			const device_id = stream.getAudioTracks()[0].getSettings().deviceId;
+			const l = await navigator.mediaDevices.enumerateDevices();
+			l.filter((device)=>( device.kind == 'audioinput' && device.deviceId == device_id )).forEach((device)=>{ label = device.label; });
+			stream.getTracks().forEach( track => track.stop() );
+			await ctx.close();
+		}
+		else label = NativeSpeech.getMicName(); // android では mic_monitor_t.get_device_label() は空文字を返す。
 		return label;
 	}
 
-	static async create(ui_element,label) {
-		if ( label === undefined ) { label = await mic_monitor_t.get_device_label(); } // recognizer_android 対応
+	static async create(ui_element) {
+		const label = await mic_monitor_t.get_device_label();
 		return new mic_monitor_t(ui_element,label);
 	}
 
 	constructor(ui_element,label) {
 		this.ui_element = ui_element;
-		this.label = label;
+		this.label = ( label.length == 0 ? "不明" : label ); // 空の label では tooltip が機能しない。
 		this.standalone = false;
 		this.timer = 0;
+		$(this.ui_element).attr({'data-bs-toggle':'tooltip','data-bs-placement':'top','title':this.label});
+		this.tooltip = bootstrap.Tooltip.getOrCreateInstance(this.ui_element,{trigger:( typeof NativeSpeech == 'undefined' ? 'hover' : 'manual' )});
 	}
 
-	set_level(l) { $(this.ui_element).css('--bs-btn-bg','rgb(0,'+l+',0)'); }
+	set_level(pk) { $(this.ui_element).css({'--bs-btn-bg':'rgb(0,'+pk+',0)','background-color':'var(--bs-btn-bg)'}); }
 
 	async start() {
 		if (this.standalone) {
@@ -49,23 +54,16 @@ class mic_monitor_t {
 				this.analyzer.getByteTimeDomainData(this.data);
 				const d = Array.from(this.data);
 				const pk = Math.min(255,4*d.reduce((acc,c)=>Math.max(acc,Math.abs(c-128)),0));
-				$(this.ui_element).css('--bs-btn-bg','rgb(0,'+pk+',0)'); // background-color ではなく --bs-btn-bg を使うと btn-outline-success が崩れない
+				$(this.ui_element).css({'--bs-btn-bg':'rgb(0,'+pk+',0)','background-color':'var(--bs-btn-bg)'}); // --bs-btn-bg を使うと btn-outline-success が崩れない
 			},1000);
 		}
-		$(this.ui_element).attr({'data-bs-toggle':'tooltip','data-bs-placement':'top','title':this.label});
-		this.tooltip = new bootstrap.Tooltip($(this.ui_element)[0],{trigger:'hover focus'});
-//		if ( this.toast === undefined ) {
-//			// mic_monitor_t 作成後、最初の start() だけ表示する。デフォルト動作で 5 秒で消える。
-//			const t = $(this.ui_element).get(0);
-//			$(t).find('.toast-body').text(this.label);
-//			this.toast = bootstrap.Toast.getOrCreateInstance(t);
-//			this.toast.show();
-//		}
+		if ( typeof NativeSpeech != 'undefined' ) {
+			this.tooltip.show();
+			setTimeout(()=>{ this.tooltip.hide(); },1000);
+		}
 	}
 
 	async stop() {
-		if (this.tooltip) { this.tooltip.dispose(); this.tooltip = undefined; }
-//		if (this.toast) { this.toast.dispose(); this.toast = null; }
 		if (this.standalone) {
 			clearInterval(this.timer);
 			this.timer = 0;
@@ -77,7 +75,6 @@ class mic_monitor_t {
 			this.data = null;
 		}
 		$(this.ui_element).removeAttr('data-bs-toggle data-bs-placement title').css('--bs-btn-bg','rgb(0,0,0)');
-//		$(this.ui_element).css('--bs-btn-bg','rgb(0,0,0)');
 	}
 };
 
