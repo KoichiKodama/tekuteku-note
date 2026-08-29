@@ -78,15 +78,22 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 static AAssetManager* aasset_mgr = nullptr;
-std::string asset_read( AAssetManager* mgr, const std::string& top, const std::string& file_name ) {
-	std::string f = top+file_name;
-	AAsset* asset = AAssetManager_open(mgr,f.c_str(),AASSET_MODE_BUFFER);
+std::string asset_read( const std::string& file_name ) {
+	std::string f = "www"+file_name;
+	AAsset* asset = AAssetManager_open(aasset_mgr,f.c_str(),AASSET_MODE_BUFFER);
 	if (!asset) return "";
 	off_t length = AAsset_getLength(asset);
 	std::string content(length,'\0');
 	AAsset_read(asset,&content[0],length);
 	AAsset_close(asset);
 	return content;
+}
+#else
+std::string asset_read( const std::string& file_name ) {
+	std::string body;
+	std::ifstream f("."+file_name);
+	if (f) body.append(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());
+	return body;
 }
 #endif
 
@@ -100,7 +107,7 @@ namespace beast = boost::beast;
 namespace asio = boost::asio;
 
 static nlohmann::json m_cfg;
-static std::string m_version = "build 2026-08-14";
+static std::string m_version = "build 2026-08-29";
 static std::string m_hostname_local = "";
 static std::string m_logfile = "tekuteku-note.log";
 static std::string m_local_folder = ".";
@@ -797,16 +804,7 @@ void exec_http_session( tcp_stream_t& stream, asio::yield_context yield ) {
 		#endif
 	}
 	else {
-		std::string body;
-		#ifndef __ANDROID__
-		std::ifstream f("."+t.path());
-		if (f) {
-			body.append(std::istreambuf_iterator<char>(f),std::istreambuf_iterator<char>());
-			f.close();
-		}
-		#else
-		body = asset_read(aasset_mgr,"www",t.path());
-		#endif
+		std::string body = asset_read(t.path());
 		beast::http::response<beast::http::string_body> res{
 			body.empty() ? beast::http::status::not_found : beast::http::status::ok, 
 			req.version() 
@@ -962,23 +960,7 @@ void launch_browser() {
 	#endif
 }
 
-#ifdef __ANDROID__
-void tekuteku_stop() {
-	request_broadcast.stop();
-	m_cancellation_mgr.cancel();
-}
-#endif
-
-#if !defined(__ANDROID__)
 int main( int argc, char** argv ) {
-#else
-int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_path ) {
-	if ( thread_x.joinable() ) { log("tekuteku_server already running. skipping."); return 0; }
-	if ( mgr == nullptr ) { log("aasset_mgr is nullptr"); return 1; }
-	m_port = port;
-	aasset_mgr = mgr;
-	if ( internal_storage_path != nullptr ) { m_local_folder = internal_storage_path; }
-#endif
 	try {
 		#ifdef _WIN32
 		winrt::init_apartment();
@@ -996,13 +978,13 @@ int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_
 		#endif
 		#endif
 
-		#if !defined(__ANDROID__)
-		std::string fname_config = (boost::format("%s/config.json") % m_local_folder).str();
-		argc--; argv++;
-		while ( argc != 0 ) {
-			if ( strcmp(*argv,"--config") == 0 ) { argc--; argv++; fname_config = *argv; }
-			else throw std::runtime_error((boost::format("unknown option %s") % argv).str());
+		std::string fname_config = m_local_folder+"/config.json";
+		while (argc) {
 			argc--; argv++;
+			if (argc) {
+				if ( strcmp(*argv,"--config") == 0 ) { argc--; argv++; fname_config = *argv; }
+				else throw std::runtime_error((boost::format("unknown option %s") % argv).str());
+			}
 		}
 		{
 		std::ifstream f(fname_config);
@@ -1015,20 +997,6 @@ int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_
 		else m_logfile = (boost::format("%s/tekuteku-note.log") % m_local_folder).str();
 		if ( m_cfg.contains("magic") ) m_magic = m_cfg["magic"].get<std::string>();
 		if ( m_cfg.contains("broadcast_interval") ) request_broadcast.set_interval(m_cfg["broadcast_interval"].get<int>());
-		#else
-		std::ifstream f(m_local_folder+"/config.json");
-		if (f.is_open()) {
-			m_cfg = nlohmann::json::parse(f);
-			f.close();
-		}
-		if ( m_cfg.contains("port") ) {
-			m_port = m_cfg["port"].get<int>();
-			m_logfile = (boost::format("%s/tekuteku-note-%04d.log") % m_local_folder % m_port).str();
-		}
-		else m_logfile = (boost::format("%s/tekuteku-note.log") % m_local_folder).str();
-		if ( m_cfg.contains("magic") ) m_magic = m_cfg["magic"].get<std::string>();
-		if ( m_cfg.contains("broadcast_interval") ) request_broadcast.set_interval(m_cfg["broadcast_interval"].get<int>());
-		#endif
 		truncate_log();
 		log(boost::format("local_folder = %s") % m_local_folder);
 
@@ -1111,3 +1079,18 @@ int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_
 	#endif
 	return 1;
 }
+
+#if defined(__ANDROID__)
+int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_path ) {
+	if ( thread_x.joinable() ) { log("tekuteku_server already running. skipping."); return 0; }
+	if ( mgr == nullptr ) { log("aasset_mgr is nullptr"); return 1; }
+	m_port = port;
+	aasset_mgr = mgr;
+	if ( internal_storage_path != nullptr ) { m_local_folder = internal_storage_path; }
+	return main(0,nullptr);
+}
+void tekuteku_stop() {
+	request_broadcast.stop();
+	m_cancellation_mgr.cancel();
+}
+#endif
