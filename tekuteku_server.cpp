@@ -107,7 +107,7 @@ namespace beast = boost::beast;
 namespace asio = boost::asio;
 
 static nlohmann::json m_cfg;
-static std::string m_version = "build 2026-08-29";
+static std::string m_version = "build 2026-10-27";
 static std::string m_hostname_local = "";
 static std::string m_logfile = "tekuteku-note.log";
 static std::string m_local_folder = ".";
@@ -866,27 +866,6 @@ void exec_listen( asio::io_context& ioc, asio::ip::tcp::endpoint endpoint, asio:
 }
 #endif
 
-void terminate_server() {
-	request_broadcast.stop();
-	if (true) log_whiteboard();
-	log(boost::format("debug_write_full = %d") % debug_write_full);
-	log(boost::format("debug_whiteboard_update = %d") % debug_whiteboard_update);
-	log("service stopped");
-
-	debug_write_full = 0;
-	debug_whiteboard_update = 0;
-	m_takers.clear();
-	m_whiteboard.clear();
-	m_port = DEFAULT_PORT;
-	m_servers.clear();
-	num_connected = 0;
-	whiteboard_updated_index = 0;
-	whiteboard_updated = false;
-	network_changed = false;
-	ioc_x.restart();
-	request_broadcast.clear();
-}
-
 std::string load_file_all( const std::string& fname ) {
 	std::string s;
 	std::ifstream x(fname);
@@ -960,6 +939,31 @@ void launch_browser() {
 	#endif
 }
 
+void terminate_server() {
+	if (thread_x.joinable()) {
+		request_broadcast.stop();
+		m_cancellation_mgr.cancel();
+		thread_x.join();
+	}
+	if (true) log_whiteboard();
+	log(boost::format("debug_write_full = %d") % debug_write_full);
+	log(boost::format("debug_whiteboard_update = %d") % debug_whiteboard_update);
+	log("service stopped");
+	#if defined(__ANDROID__)
+	m_takers.clear();
+	m_whiteboard.clear();
+	m_servers.clear();
+	num_connected = 0;
+	whiteboard_updated_index = 0;
+	whiteboard_updated = false;
+	network_changed = false;
+	ioc_x.restart();
+	request_broadcast.clear();
+	debug_write_full = 0;
+	debug_whiteboard_update = 0;
+	#endif
+}
+
 int main( int argc, char** argv ) {
 	try {
 		#ifdef _WIN32
@@ -1008,14 +1012,17 @@ int main( int argc, char** argv ) {
 		load_server_certificate(ctx,key,crt,chain,pwd);
 		#endif
 
+		// 同一ポートでの多重起動禁止
 		#if !defined(__ANDROID__)
-		// 同一ポートでの多重起動禁止はトレーの存在確認で行う。
-		std::string tray_name = (boost::format("tekuteku-note-%04d") % m_port).str().c_str();
+		std::string tray_name = (boost::format("tekuteku-note-%04d") % m_port).str();
 		if ( tray_exist(tray_name.c_str()) == 1 ) {
-			log("avoid starting multiple servers");
+			log("avoid to start multiple servers");
 			launch_browser();
 			return 0;
 		}
+		if ( tray_init(tray_name.c_str(),"tekuteku.ico") != 0 ) { log("tray_init failed"); return 0; }
+		#else
+		if ( thread_x.joinable() ) { log("avoid to start multiple servers."); return 0; }
 		#endif
 
 		#if defined(_WIN32) && !defined(MSIX)
@@ -1049,26 +1056,26 @@ int main( int argc, char** argv ) {
 				ioc_x.run();
 				m_takers.clear();
 			}
-			catch ( boost::system::system_error& e ) { log(boost::format("boost exception in thread_x : %s") % e.what()); }
+			catch ( boost::system::system_error& e ) {
+				log(boost::format("boost exception in thread_x : %s") % e.what());
+				#if !defined(__ANDROID__)
+				tray_terminate();
+				#endif
+			}
 			log("thread_x stopped");
 		}));
 
 		#if !defined(__ANDROID__)
-		launch_browser();
-		if ( tray_init((boost::format("tekuteku-note-%04d") % m_port).str().c_str(),"tekuteku.ico",terminate_server) == 0 ) {
-			while ( tray_loop(1) == 0 ) {}
-			request_broadcast.stop();
-			m_cancellation_mgr.cancel();
-		}
+			launch_browser();
+			while ( tray_loop(1,terminate_server) == 0 ) {}
+			#if defined(_WIN32) && !defined(MSIX)
+			if ( m_cfg.contains("exec") ) { for (auto& a : m_cfg["exec"]) SendMessage(FindWindow("TRAY",a.get<std::string>().c_str()),WM_CLOSE,0,0); }
+			for (auto& proc:m_exec) { proc.terminate(); }
+			#endif
+		#else
+			if (thread_x.joinable()) thread_x.join();
+			terminate_server();
 		#endif
-
-		#if defined(_WIN32) && !defined(MSIX)
-		if ( m_cfg.contains("exec") ) { for (auto& a : m_cfg["exec"]) SendMessage(FindWindow("TRAY",a.get<std::string>().c_str()),WM_CLOSE,0,0); }
-		for (auto& proc:m_exec) { proc.terminate(); }
-		#endif
-
-		if (thread_x.joinable()) thread_x.join();
-		terminate_server();
 		return 0;
 	}
 	catch ( boost::system::system_error& e ) { log(boost::format("boost exception : %s") % e.what()); }
@@ -1082,8 +1089,7 @@ int main( int argc, char** argv ) {
 
 #if defined(__ANDROID__)
 int tekuteku_server( int port, AAssetManager* mgr, const char* internal_storage_path ) {
-	if ( thread_x.joinable() ) { log("tekuteku_server already running. skipping."); return 0; }
-	if ( mgr == nullptr ) { log("aasset_mgr is nullptr"); return 1; }
+	if ( mgr == nullptr ) { log("aasset_mgr is null"); return 1; }
 	m_port = port;
 	aasset_mgr = mgr;
 	if ( internal_storage_path != nullptr ) { m_local_folder = internal_storage_path; }
