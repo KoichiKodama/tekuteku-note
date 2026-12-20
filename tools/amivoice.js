@@ -290,6 +290,7 @@ function create_amivoice( level_meter = null ) {
 		socket_.onopen = function(event) { state_ = 2; wrp_.connectEnded?.(); if ( interlock_ ) feedDataResume_(); };
 
 		socket_.onclose = function(event) {
+			// 認証エラーの場合 state_ == 7, event.code == 1006 ( 通常は 1000 ) で切断されるので、disconnectStarted で event.code を通知する。
 			switch(state_) {
 			case 1: state_ = 0; wrp_.disconnectEnded?.(); interlock_ = false; break;
 			case 2: state_ = 0; wrp_.disconnectStarted?.(); wrp_.disconnectEnded?.(); interlock_ = false; break;
@@ -297,7 +298,7 @@ function create_amivoice( level_meter = null ) {
 			case 4:
 			case 5: wrp_.feedDataPauseStarted?.();
 			case 6: state_ = 17; wrp_.disconnectStarted?.(); if ( !reason_ ) reason_ = {code: 3, message: "Disconnected from WebSocket server"}; recorder_.pause(); break;
-			case 7: state_ = 17; wrp_.disconnectStarted?.(); if ( !reason_ ) reason_ = {code: 3, message: "Disconnected from WebSocket server"}; break;
+			case 7: state_ = 17; wrp_.disconnectStarted?.(event.code); if ( !reason_ ) reason_ = {code: 3, message: "Disconnected from WebSocket server"}; break;
 			case 8: state_ = 0; wrp_.disconnectEnded?.(); interlock_ = false; break;
 			case 23: state_ = 13; wrp_.disconnectStarted?.(); break;
 			case 27: state_ = 17; wrp_.disconnectStarted?.(); break;

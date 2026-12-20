@@ -37,6 +37,7 @@
 #include <mutex>
 #include <vector>
 #include <map>
+#include <queue>
 #include <algorithm>
 #include <functional>
 #include <chrono>
@@ -107,7 +108,7 @@ namespace beast = boost::beast;
 namespace asio = boost::asio;
 
 static nlohmann::json m_cfg;
-static std::string m_version = "build 2026-10-27";
+static std::string m_version = "build 2026-12-20";
 static std::string m_hostname_local = "";
 static std::string m_logfile = "tekuteku-note.log";
 static std::string m_local_folder = ".";
@@ -267,20 +268,20 @@ using socket_t = asio::ip::tcp::socket;
 
 struct taker_info_t {
 	taker_info_t() : is_readonly(false),is_init(false),whiteboard_voice_index(0) {};
-	int num;
-	std::string id;
+	int id;	// テイカー通番
+	std::string name; // テイカーのアドレスとポート
 	std::string text; // 未確定テキスト
 	bool is_readonly;
 	bool is_init;
-	int whiteboard_voice_index; // 音声認識での最初の未確定の直前
+	int whiteboard_voice_index; // 音声認識での最初の未確定の１つ前
 };
 struct whiteboard_element_t {
-	whiteboard_element_t() : id(-1),edit(0),tobe_sent(true),num(-1) {};
-	whiteboard_element_t( const std::string& text, int id, int num ) : text(text),id(id),edit(0),tobe_sent(true),num(num) {};
+	whiteboard_element_t() : id_voice(-1),id_speaker(0),edit(0),tobe_sent(true) {};
+	whiteboard_element_t( const std::string& text, int id_voice, int id_speaker ) : text(text),id_voice(id_voice),id_speaker(id_speaker),edit(0),tobe_sent(true) {};
 	std::string text;
-	int num;	// 新規入力テイカーの通番
-	int id;		// テイカー毎の音声認識の行番号
-	int edit;	// 編集行の排他制御で 0:編集無 1:編集中 2:編集済 とし、編集中では編集テイカーの通番を１ビット左シフトして埋め込む
+	int id_speaker; // 話者番号
+	int id_voice;	// 下位１バイトにテイカー通番を、上位バイトにテイカー毎の音声認識行番号を埋込み
+	int edit;		// 編集行の排他制御のため 0:編集無 1:編集中 2:編集済 とし、編集中では編集テイカーの通番を１ビット左シフトして埋め込む
 	bool tobe_sent;
 };
 
@@ -288,7 +289,7 @@ std::map<std::shared_ptr<websocket_stream_t>,taker_info_t> m_takers;
 std::vector<whiteboard_element_t> m_whiteboard;
 asio::ip::port_type m_port = DEFAULT_PORT;
 std::vector<network_t> m_servers;
-int num_connected = 0;	// 延べ接続テイカー
+std::priority_queue<int,std::vector<int>,std::greater<int>> id_pool;
 int whiteboard_updated_index = 0;
 bool whiteboard_updated = false;
 bool network_changed = false;
@@ -332,7 +333,7 @@ bool log_whiteboard() {
 	out << t << boost::format("==== whiteboard (%d) ====\n") % m_whiteboard.size();
 	std::for_each(m_whiteboard.begin(),m_whiteboard.end(),[&out,t]( const auto& c ){
 		const std::vector<std::string> l = split(c.text);
-		std::for_each(l.begin(),l.end(),[&out,t]( const auto& s ){ out << t << s << "\n"; });
+		std::for_each(l.begin(),l.end(),[&out,&t,&c]( const auto& s ){ out << t << "[" << c.id_speaker << "] " << s << "\n"; });
 	});
 	out << t << "==== whiteboard ====\n";
 	return true;
@@ -387,9 +388,10 @@ void broadcast_status( asio::yield_context yield ) {
 				auto& c = m_whiteboard[i];
 				if ( c.tobe_sent == true ) {
 					nlohmann::json x;
-					x["text"] = c.text;
 					x["i"] = i;
+					x["text"] = c.text;
 					x["edit"] = (c.edit&0x01);
+					x["id_speaker"] = c.id_speaker;
 					j_whiteboard.emplace_back(x);
 					j_whiteboard_full[i] = x;
 					c.tobe_sent = false;
@@ -409,7 +411,7 @@ void broadcast_status( asio::yield_context yield ) {
 				nlohmann::json x;
 				if (!t.is_readonly) x["text"] = t.text;
 				x["id"] = t.id;
-				x["num"] = t.num;
+				x["name"] = t.name;
 				j_takers.emplace_back(x);
 			}
 		}
@@ -430,9 +432,9 @@ void broadcast_status( asio::yield_context yield ) {
 				beast::flat_buffer b = copy_to_buffer(x.dump());
 				boost::system::error_code ec;
 				p_ws->async_write(b.data(),yield[ec]);
-				if (ec) log(boost::format("write error %s (%s)") % t.id % ec.message());
+				if (ec) log(boost::format("write error %s (%s)") % t.name % ec.message());
 			}
-			else log(boost::format("write skipped %s") % t.id);
+			else log(boost::format("write skipped %s") % t.name);
 		}
 
 		#ifndef USE_SSL
@@ -440,12 +442,12 @@ void broadcast_status( asio::yield_context yield ) {
 			network_changed = false;
 			for (auto& e:m_takers) {
 				const taker_info_t& info = e.second;
-				if ( is_localhost(info.id) ) {
+				if ( is_localhost(info.name) ) {
 					std::shared_ptr<websocket_stream_t> p_ws = e.first;
 					nlohmann::json x;
 					x["type"] = 0;
 					x["id"] = info.id;
-					x["num"] = info.num;
+					x["name"] = info.name;
 					x["server"] = nlohmann::json::array();
 					for (auto ii=m_servers.begin();ii!=m_servers.end();ii++) {
 						const std::string a = (*ii).address.to_string();
@@ -454,7 +456,7 @@ void broadcast_status( asio::yield_context yield ) {
 					beast::flat_buffer b = copy_to_buffer(x.dump());
 					boost::system::error_code ec;
 					p_ws->async_write(b.data(),yield[ec]);
-					if (ec) log(boost::format("error notify network change to %s (%s)") % info.id % ec.message());
+					if (ec) log(boost::format("error notify network change to %s (%s)") % info.name % ec.message());
 				}
 			}
 		}
@@ -464,6 +466,8 @@ void broadcast_status( asio::yield_context yield ) {
 }
 
 void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yield_context yield ) {
+	if (id_pool.empty()) { log("too many clients connected"); return; }
+
 	taker_info_t info;
 	try {
 		auto p_cancel = std::make_shared<asio::cancellation_signal>();
@@ -471,21 +475,21 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 
 		boost::system::error_code ec;
 		auto ep = beast::get_lowest_layer(*p_ws).socket().remote_endpoint(ec);
-		info.id = ( boost::format("%s:%d") % ep.address().to_string() % ep.port() ).str();
-		info.num = num_connected++;
+		info.name = ( boost::format("%s:%d") % ep.address().to_string() % ep.port() ).str();
+		info.id = id_pool.top(); id_pool.pop(); // 空いている id の小さいものから配布
 		info.is_init = true;
 
 		nlohmann::json r;
 		r["type"] = 0;
 		r["id"] = info.id;
-		r["num"] = info.num;
+		r["name"] = info.name;
 		r["server"] = nlohmann::json::array();
 		for (auto ii=m_servers.begin();ii!=m_servers.end();ii++) {
 			const std::string a = (*ii).address.to_string();
 			r["server"].push_back(( m_port == DEFAULT_PORT ? a : ( boost::format("%s:%d") % a % m_port ).str() ));
 		}
 		if (!m_hostname_local.empty()) r["server_mdns"] = m_hostname_local+( m_port == DEFAULT_PORT ? "" : ( boost::format(":%d") % m_port ).str() );
-		if ( m_local_folder != "." && is_localhost(info.id) ) r["local_folder"] = m_local_folder;
+		if ( m_local_folder != "." && is_localhost(info.name) ) r["local_folder"] = m_local_folder;
 		#ifdef USE_SSL
 		if ( m_cfg.contains("yyprobe") ) r["yyprobe"] = m_cfg["yyprobe"];
 		if ( m_cfg.contains("vosk") ) r["vosk"] = m_cfg["vosk"];
@@ -493,7 +497,7 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 		if ( m_cfg.contains("amivoice") ) r["amivoice"] = m_cfg["amivoice"];
 		if ( m_cfg.contains("google-translate") ) r["google-translate"] = m_cfg["google-translate"];
 		#else
-		if ( is_localhost(info.id) ) {
+		if ( is_localhost(info.name) ) {
 			if ( m_cfg.contains("yyprobe") ) r["yyprobe"] = m_cfg["yyprobe"];
 			if ( m_cfg.contains("vosk") ) r["vosk"] = m_cfg["vosk"];
 			if ( m_cfg.contains("whisper") ) r["whisper"] = m_cfg["whisper"];
@@ -506,27 +510,27 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 		p_ws->async_write(b.data(),yield[ec]); // m_takers 未登録なので broadcast_status とは干渉しない。
 		m_takers[p_ws] = info;
 		request_broadcast.set();
-		log(boost::format("session start %s total=%d") % info.id % m_takers.size());
+		log(boost::format("session start %s total=%d") % info.name % m_takers.size());
 
 		for (;;) {
 			taker_info_t& info = m_takers[p_ws];
 			beast::flat_buffer buffer;
 			p_ws->async_read(buffer,asio::bind_cancellation_slot(p_cancel->slot(),yield[ec]));
 			if ( ec == beast::websocket::error::closed ) {
-				log(boost::format("read close %s") % info.id);
+				log(boost::format("read close %s") % info.name);
 				break;
 			}
 			// SSL 接続で ec == asio::ssl::error::stream_truncated を除外した為に無限ループになったと推測。
 			if (ec) {
-				log(boost::format("read %s/%s") % info.id % ec.message());
+				log(boost::format("read %s/%s") % info.name % ec.message());
 				break;
 			}
 			std::string s = beast::buffers_to_string(buffer.data());
-			if ( s.empty() == false ) {
+			if (!s.empty()) {
 				nlohmann::json json_i = nlohmann::json::parse(s);
 				int status = json_i["status"];
 				if ( status == 8 ) {
-					log(boost::format("clear whiteboard by %s") % info.id);
+					log(boost::format("clear whiteboard by %s") % info.name);
 					log_whiteboard();
 					m_whiteboard.clear();
 					std::for_each(m_takers.begin(),m_takers.end(),[]( auto& e ){ e.second.whiteboard_voice_index = 0; });
@@ -536,29 +540,31 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 				if ( status == 9 ) info.is_init = true;
 				if ( status == 2 ) {
 					// 新規音声認識セッション開始
-					std::for_each(m_whiteboard.begin()+info.whiteboard_voice_index,m_whiteboard.end(),[&info]( auto& c ){ if ( info.num == c.num ) { c.id = -1; if ( c.edit == 2 ) c.edit = 0; } });
+					std::for_each(m_whiteboard.begin()+info.whiteboard_voice_index,m_whiteboard.end(),[&info]( auto& c ){ if ( (c.id_voice&0xff) == info.id ) { c.id_voice = -1; if ( c.edit == 2 ) c.edit = 0; } });
 					info.whiteboard_voice_index = static_cast<int>(m_whiteboard.size());
 				}
-				if ( json_i.contains("text") == true ) {
+				if (json_i.contains("text")) {
 					std::string text = json_i["text"];
 					int text_index = json_i["text_index"];
+					int id_speaker = json_i["id_speaker"];
 					info.is_readonly = false;
 					info.text = "";
 					if ( status == 1 && text.empty() == false ) {	// 空文字は無視する仕様
 						if ( text_index == -1 ) {
-							m_whiteboard.push_back(whiteboard_element_t(text,-1,info.num));
+							m_whiteboard.push_back(whiteboard_element_t(text,-1,id_speaker));
 						}
 						else if ( text_index >= 0 ) {
 							if ( text_index < m_whiteboard.size() ) {
 								auto& c = m_whiteboard[text_index];
 								c.text = text;
-								c.edit = ( c.id == -1 ? 0:2 ); // 音声認識中の編集は c.edit = 2 で区別する
+								c.id_speaker = id_speaker;
+								c.edit = ( c.id_voice == -1 ? 0:2 ); // 音声認識中の編集は c.edit = 2 で区別する
 								c.tobe_sent = true;
 								whiteboard_updated_index = std::min(whiteboard_updated_index,text_index);
 							}
-							else m_whiteboard.push_back(whiteboard_element_t(text,-1,info.num)); // 未確定の音声認識結果で削除されたものを編集した場合
+							else m_whiteboard.push_back(whiteboard_element_t(text,-1,id_speaker)); // 未確定の音声認識結果で削除されたものを編集した場合
 						}
-						else log(boost::format("unexpected text %s %d '%s'") % info.id % text_index % text);
+						else log(boost::format("unexpected text %s %d '%s'") % info.name % text_index % text);
 						whiteboard_updated = true;
 						if ( m_whiteboard.size() > std::numeric_limits<int>::max() ) throw std::runtime_error("whiteboard.size() exceeds");
 					}
@@ -567,7 +573,7 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 						if ( text_index >= 0 && text_index < m_whiteboard.size() ) {
 							auto& c = m_whiteboard[text_index];
 							c.text = text;
-							c.edit = ((info.num<<1)|0x01);
+							c.edit = ((info.id<<1)|0x01);
 							c.tobe_sent = true;
 							whiteboard_updated_index = std::min(whiteboard_updated_index,text_index);
 							whiteboard_updated = true;
@@ -576,6 +582,7 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 				}
 				else info.is_readonly = true;
 				if ( json_i.contains("voice_text") == true && json_i["voice_text"].empty() == false ) {
+					int id_speaker = json_i["id_speaker"];
 					auto& l = json_i["voice_text"];
 					auto ii = m_whiteboard.begin()+info.whiteboard_voice_index;
 					for (int j=0;j<l.size();j++) {
@@ -583,14 +590,15 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 						const int id = x["id"];
 						const bool is_final = x["final"];
 						std::string text = x["text"].get<std::string>() + ( is_final ? "" : "..." );
-						ii = std::find_if(ii,m_whiteboard.end(),[id,&info]( const auto& c ){ return ( c.num == info.num && c.id == id ? true : false ); });
+						ii = std::find_if(ii,m_whiteboard.end(),[id,&info]( const auto& c ){ return ( c.id_voice == (info.id|(id<<8)) ? true : false ); });
 						if ( ii == m_whiteboard.end() ) {
-							ii = m_whiteboard.insert(ii,whiteboard_element_t(text,id,info.num));
+							ii = m_whiteboard.insert(ii,whiteboard_element_t(text,(info.id|(id<<8)),id_speaker));
 						}
 						else {
 							auto& c = (*ii);
 							if ( c.edit == 0 && c.text != text ) { // 人の修正あれば音声認識結果を更新しない
 								c.text = text;
+								c.id_speaker = id_speaker;
 								c.tobe_sent = true;
 								whiteboard_updated_index = std::min(whiteboard_updated_index,static_cast<int>(std::distance(m_whiteboard.begin(),ii)));
 							}
@@ -599,12 +607,14 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 					}
 					if ( json_i.contains("voice_last") ) {
 						const int id_last = json_i["voice_last"];
-						for (;ii!=m_whiteboard.end();) { if ( (*ii).num == info.num && (*ii).id > id_last ) { ii = m_whiteboard.erase(ii); } else { ii++; } }
+						for (;ii!=m_whiteboard.end();) {
+							int id_voice = (*ii).id_voice;
+							if ( (id_voice&0xff) == info.id && (id_voice>>8) > id_last ) { ii = m_whiteboard.erase(ii); } else { ii++; } }
 					}
 					if ( json_i.contains("voice_fixed") ) {
-						const int id_fixed = json_i["voice_fixed"];
+						int id_fixed = json_i["voice_fixed"];
 						auto ii = m_whiteboard.begin()+info.whiteboard_voice_index;
-						auto jj = std::find_if(ii,m_whiteboard.end(),[id_fixed,&info]( const auto& c ){ return ( c.num == info.num && c.id == id_fixed ); });
+						auto jj = std::find_if(ii,m_whiteboard.end(),[id_fixed,&info]( const auto& c ){ return ( c.id_voice == (info.id|(id_fixed<<8)) ); });
 						if ( jj != m_whiteboard.end() ) info.whiteboard_voice_index = static_cast<int>(std::distance(m_whiteboard.begin(),++jj)); // voice_fixed が前と同じ場合には見つからない
 					}
 					whiteboard_updated = true;
@@ -612,15 +622,15 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 				request_broadcast.set();
 			}
 		}
-		log(boost::format("session stop %s") % info.id);
+		log(boost::format("session stop %s") % info.name);
 	}
-	catch ( boost::system::system_error& e ) { log(boost::format("boost exception in exec_websocket_session %s : %s") % info.id % e.what()); }
-	catch ( std::exception& e ) { log(boost::format("exception in exec_websocket_session %s : %s") % info.id % e.what()); }
+	catch ( boost::system::system_error& e ) { log(boost::format("boost exception in exec_websocket_session %s : %s") % info.name % e.what()); }
+	catch ( std::exception& e ) { log(boost::format("exception in exec_websocket_session %s : %s") % info.name % e.what()); }
 
 	// 編集中と音声認識中の行を確定しておく
 	for (int i=0;i<m_whiteboard.size();i++) {
 		auto& c = m_whiteboard[i];
-		if (!((c.edit&0x01) == 1 && (c.edit>>1) == info.num )) continue;
+		if (!((c.edit&0x01) == 1 && (c.edit>>1) == info.id )) continue;
 		c.edit = 0;
 		c.tobe_sent = true;
 		whiteboard_updated_index = std::min<int>(whiteboard_updated_index,i);
@@ -629,6 +639,7 @@ void exec_websocket_session( std::shared_ptr<websocket_stream_t> p_ws, asio::yie
 	m_takers.erase(p_ws);
 	log(boost::format("session terminated total=%d") % m_takers.size());
 	request_broadcast.set();
+	id_pool.push(info.id); // 切断したクライアントの id を回収
 }
 
 beast::string_view mime_type( const std::string& path_ex ) {
@@ -1033,6 +1044,7 @@ int main( int argc, char** argv ) {
 		}}
 		#endif
 
+		for (int i=0;i<64;i++) id_pool.push(i); // クライアント id の準備
 		m_whiteboard.reserve(4096);
 		log(boost::format("started %s on port=%d") % m_version % m_port);
 		if ( enum_network(m_servers,m_hostname_local) == false ) throw std::runtime_error("enum_network");

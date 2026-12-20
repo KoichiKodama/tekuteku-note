@@ -11,23 +11,26 @@ class mic_monitor_t {
 	label;
 
 	static async get_device_label() {
-		let label = "";
-		if ( typeof NativeSpeech == 'undefined' ) {
-			let ctx = new AudioContext();
-			let stream = await navigator.mediaDevices.getUserMedia({audio:true,video:false,});
-			const device_id = stream.getAudioTracks()[0].getSettings().deviceId;
-			const l = await navigator.mediaDevices.enumerateDevices();
-			l.filter((device)=>( device.kind == 'audioinput' && device.deviceId == device_id )).forEach((device)=>{ label = device.label; });
-			stream.getTracks().forEach( track => track.stop() );
-			await ctx.close();
+		try {
+			let label = "";
+			if ( typeof NativeSpeech == 'undefined' ) {
+				let ctx = new AudioContext();
+				let stream = await navigator.mediaDevices.getUserMedia({audio:true,video:false,});
+				const device_id = stream.getAudioTracks()[0].getSettings().deviceId;
+				const l = await navigator.mediaDevices.enumerateDevices();
+				l.filter((device)=>( device.kind == 'audioinput' && device.deviceId == device_id )).forEach((device)=>{ label = device.label; });
+				stream.getTracks().forEach( track => track.stop() );
+				await ctx.close();
+			}
+			else label = NativeSpeech.getMicName(); // android では mic_monitor_t.get_device_label() は空文字を返す。
+			return label;
 		}
-		else label = NativeSpeech.getMicName(); // android では mic_monitor_t.get_device_label() は空文字を返す。
-		return label;
+		catch (e) { console.log('mic_monotor_t.get_device_label() -> '+e); return undefined; }
 	}
 
 	static async create(ui_element) {
 		const label = await mic_monitor_t.get_device_label();
-		return new mic_monitor_t(ui_element,label);
+		return new mic_monitor_t(ui_element,( label !== undefined ? label : '' )); // マイクが見つからなくても不明として作成する。
 	}
 
 	constructor(ui_element,label) {

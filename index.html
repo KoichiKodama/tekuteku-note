@@ -2,7 +2,7 @@
 <html lang='ja'>
 <head>
 <meta charset="utf-8">
-<title>てくてくノート ver 2026-09-24</title>
+<title>てくてくノート ver 2026-12-20</title>
 <link href='./tools/bootstrap-5.3.0/css/bootstrap.min.css' rel='stylesheet'>
 <link rel='icon' href='./tekuteku.ico'>
 <meta name='viewport' content='width=device-width,initial-scale=1,shrink-to-fit=no,user-scalable=no'> <!-- user-scalable=no でスマホ入力での画面縮小を抑制できる -->
@@ -53,7 +53,12 @@
 </div>
 <div class="row">
 <div class="input-group">
-	<div class="btn-group me-1 taker"><input type="text" id="taker-name" class="form-control px-1 text-center" placeholder="名札" maxlength="5" size="7" value=""/></div>
+	<div class="btn-group me-1 taker">
+		<div class="dropdown" id="taker-color">
+			<button class="btn btn-outline-secondary dropdown-toggle" data-bs-toggle="dropdown" data-tooltip="true" aria-expanded="false" value="none">話者 0</button>
+			<ul class="dropdown-menu"></ul>
+		</div>
+	</div>
 	<div class="btn-group me-1 taker-voice-recognition">
 		<button class="btn btn-outline-success text-nowrap" id="recognition-control" value="0" disabled>音声認識開始</button>
 		<div class="dropdown" id="recognition-engine">
@@ -204,7 +209,7 @@
 <script type="text/javascript" src='./tools/crypto.js'></script>
 <script type="text/javascript" src="./tools/amivoice.js"></script>
 <script type="text/javascript" src="./tools/mic.js"></script>
-<script type="text/javascript">
+<script type="module"> // 最上位で async 関数を実行するため type="module" に変更する
 'use strict';
 
 class mutex_t {
@@ -223,7 +228,6 @@ const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecogni
 
 let local_folder = ""; // msix でインストールした際の LocalState の場所
 let tekuteku_url = "";
-let taker_name = "";
 let screen_mode = 0; // 0:標準, 1:見るだけ, 2:字幕表示
 let translate_lang_to = 'none';
 let auto_scroll_whiteboard = true;
@@ -238,13 +242,15 @@ let host = ""; // tekuteku_server のアドレスか DNS 名
 let hostname_mdns = ""; // tekuteku_server の mDNS 名 ( host がアドレスの場合 iPad の接続に必要 )
 let id;	// 自分自身の識別子
 let whiteboard = [];
-let my_text_index = -1;	// -1 : 通常入力, >=0 : 編集した whiteboard の行番号
-let my_text_previous = '';
+let m_text_bk = undefined; // ホワイトボードの修正を行う場合のバックアップ情報 {i,text,speaker} 
+let id_speaker = [0]; // 話者番号(スタック可)
 let m_takers = [];
 let timer_reset; // 強制消去用タイマー
 let timer_ping; // ソケット保持用タイマー
 let token;
+let speaker_colors = ["","var(--bs-pink)","var(--bs-teal)","var(--bs-orange)","var(--bs-cyan)"];
 
+let use_voice_recognition = false; // ページ読込時に判定し、音声認識利用可の場合 true とする
 let recognizer = null;
 let recognized_text_list = [];
 let lang_processlocally = [];
@@ -307,7 +313,10 @@ async function recognizer_amivoice() {
 
 	wrp.connectStarted = function(){ change_state(1); };
 	wrp.connectEnded = function(){};
-	wrp.disconnectStarted = function(){ change_state(1); };
+	wrp.disconnectStarted = function(code){
+		change_state(1);
+		if ( code !== undefined && code != 1000 ) alert('AmiVoice エラーです。config.json は更新しましたか？');
+	};
 	wrp.disconnectEnded = function(){ change_state(0); };
 	wrp.feedDataResumeStarted = function(){};
 	wrp.feedDataResumeEnded = function(){ change_state(2); };
@@ -583,21 +592,31 @@ function my_split(s,min_length,max_length,lang) {
 	return b;
 }
 
-function socket_send( status ) {
+function socket_send( status, args ) {
 	if ( socket?.readyState === 1 ) {
 		if ( status === undefined ) { socket.send(''); return; } // ping-pong 送信
 		let response = new Object();
 		response.status = status;	// 確定入力無(0),確定入力有(1),音声認識セッション開始(2),アプリ共有更新(3),黒板クリア(8),全データ要求(9)
 		if ( status != 8 && screen_mode == 0 ) {
-			response.text = ( my_text_index == -1 ? taker_name : "" )+$('#my-text').val();
-			response.text_index = my_text_index;
+			if ( args === undefined ) {
+				response.text = $('#my-text').val();
+//				response.text_index = my_text_index;
+//				response.id_speaker = my_text_speaker;
+				response.text_index = ( m_text_bk === undefined ? -1 : m_text_bk.index );
+				response.id_speaker = id_speaker.at(-1);
+			}
+			else {
+				response.text = args.text;
+				response.text_index = args.index;
+				response.id_speaker = args.id_speaker;
+			}
 		}
 		if ( recognized_text_list.length != 0 ) {
 			response.voice_text = [];
 			for (let i=0;i<recognized_text_list.length;i++) {
 				let c = recognized_text_list[i];
 				if ( c.tobe_sent == true ) {
-					response.voice_text.push({text:(taker_name+c.text),id:c.id,final:c.final});
+					response.voice_text.push({text:c.text,id:c.id,final:c.final});
 					c.tobe_sent = false;
 				}
 			}
@@ -608,7 +627,6 @@ function socket_send( status ) {
 			if ( recognized_text_list.length != 0 ) response.voice_last = recognized_text_list.at(-1).id;
 		}
 		socket.send(JSON.stringify(response));
-//		socket.send(new Blob([JSON.stringify(response)],{type:"application/json",}));
 		keep_alive = true;
 	}
 }
@@ -677,7 +695,7 @@ function update_table_takers() {
 		if ( c.id == id ) return;
 		if ( 'text' in c == false ) { num_ro++; return; }
 		let s = ( c.text.length == 0 ? '　' : c.text.replace(/\n/g,'<br>') ); // 空文字で行がつぶれない様に全角スペースを入れる
-		$('#table-takers > tbody').append(f(c.num,s));
+		$('#table-takers > tbody').append(f(c.id,s));
 	});
 	if ( screen_mode == 0 && !is_phone && num_ro != 0 ) $('#table-takers > tbody').append(`<tr><td class="text-center" style="width:3ch;"><img src="./emoji-smile.svg" width="16" height="16"/></td><td>${num_ro}人</td></tr>`);
 }
@@ -689,7 +707,7 @@ async function parse_token(response) {
 	// パスワードを取得する。
 	let token_pass = undefined;
 	let token_spec = 0;
-	if ( 'amivoice' in response ) { token_spec |= 0x01; }
+	if ( 'amivoice' in response && use_voice_recognition == true ) { token_spec |= 0x01; }
 	if ( 'google-translate' in response ) { token_spec |= 0x02; }
 	if ( token_spec != 0 ) {
 		switch (token_spec) {
@@ -746,7 +764,6 @@ async function parse_token(response) {
 }
 
 async function receive(event) {
-//	let response = JSON.parse( await event.data.text() ); // for binary
 	let response = JSON.parse(event.data);
 	switch ( response.type ) {
 	case 0 :
@@ -779,20 +796,18 @@ async function receive(event) {
 		response.whiteboard.forEach((c)=>{ whiteboard[c.i] = c; });
 		whiteboard.splice(response.whiteboard_size);
 		if ( response.whiteboard_size == 0 ) { $('#whiteboard-table').empty(); }
-		let t = $('#whiteboard-table > tr > td');
+		let t = $('#whiteboard-table tr > td');
 		t.slice(response.whiteboard_size).text('　').attr('name','-').removeClass('text-warning'); // whiteboard-table は縮小しない。ただし全角スペースを入れないとつぶれる模様。
 		response.whiteboard.forEach((c)=>{
 			const o = whiteboard[c.i];
 			const s = html_encode(translate_text(o));
-			if ( o.i < t.length ) {
-				let x = t.eq(o.i);
-				x.attr('name',o.i).html(s);
-				if ( o.edit == 1 ) { x.addClass('text-warning'); } else { x.removeClass('text-warning'); }
-			}
-			else { $('#whiteboard-table').append(`<tr><td name="${o.i}" ${( o.edit == 1 ? 'class="text-warning"' : '' )}>${html_decode(s)}</td></tr>`); }
+			let x = undefined;
+			if ( o.i < t.length ) { x = t.eq(o.i); } else { x = $('<td></td>'); $('#whiteboard-table').append($('<tr></tr>').append(x)); }
+			if ( o.edit == 1 ) { x.addClass('text-warning'); } else { x.removeClass('text-warning'); }
+			x.attr('name',o.i).html(s).css('color',speaker_colors[o.id_speaker]);
 		});
 		if ( auto_scroll_whiteboard == true ) $('#whiteboard-div')[0].scroll({top:$('#whiteboard-div')[0].scrollHeight,behavior:'instant'});
-		m_takers = response.takers.sort((x,y)=>{ return (( 'text' in x ? x.num : -1 )-( 'text' in y ? y.num : -1 )); }).concat();
+		m_takers = response.takers.sort((x,y)=>{ return (( 'text' in x ? x.id : -1 )-( 'text' in y ? y.id : -1 )); }).concat();
 		update_table_takers();
 		break;
 	default : console.log(`unexpected response.type = ${response.type}`);
@@ -800,7 +815,6 @@ async function receive(event) {
 }
 
 function is_localhost() { return ( location.hostname == 'localhost' || location.hostname == '127.0.0.1' ); }
-function use_voice_recognition() { return ( location.hostname == 'localhost' || location.hostname == '127.0.0.1' || location.protocol == 'https:' ); }
 
 function append_input( s ) {
 	let o = $('#my-text').get(0);
@@ -894,7 +908,7 @@ function set_screen_mode(mode) {
 	switch(screen_mode) {
 	case 0:
 		$('.taker').show();
-		if (use_voice_recognition()) { $('.taker-voice-recognition').show(); } else { $('.taker-voice-recognition').hide(); }
+		if (use_voice_recognition) { $('.taker-voice-recognition').show(); } else { $('.taker-voice-recognition').hide(); }
 		if (is_mobile) { $('.taker-extra').hide(); } else { $('.taker-extra').show(); }
 		$('#my-text').attr('placeholder',( is_mobile ? "ここでテキスト入力" : "ここでテキスト入力。'ENTER'で送信。'SHIFT+ENTER'で改行。'ESC'で全消去。"));
 		break;
@@ -903,7 +917,7 @@ function set_screen_mode(mode) {
 	case 1:
 	case 2:
 		$('.taker,.taker-extra').hide();
-		if (use_voice_recognition()) { $('.taker-voice-recognition').show(); } else { $('.taker-voice-recognition').hide(); }
+		if (use_voice_recognition) { $('.taker-voice-recognition').show(); } else { $('.taker-voice-recognition').hide(); }
 		set_theme('dark');
 		break;
 	}
@@ -973,6 +987,13 @@ set_screen_mode();
 shortcut_from_cookie();
 textarea_height = $('#my-text').height();
 
+$("#taker-color .dropdown-menu")
+	.append('<li class="dropdown-header text-light"><h6>話者の色選択</h6></li>')
+	.append('<li class="dropdown-item-text">テイクは選択色に、ホワイトボード上では右クリックで選択色に変更できる。</li>')
+	.append('<li><hr class="dropdown-divider"></li>')
+	.append(`<li class="dropdown-item active" data-color="0">話者0</li>`);
+speaker_colors.forEach((c,i)=>{ if (i!=0) $("#taker-color .dropdown-menu").append(`<li class="dropdown-item" data-color="${i}" style="color:${c};">話者${i}</li>`); });
+
 // スマホの場合に、入力前後で入力欄 (#my-text) が画面下部になる様スクロールする
 if ( check_device() == "phone" ) $('#my-text').on('focus blur',()=>{
 	setTimeout(()=>{window.scroll({top:$('div.container-fluid > div.row:last-child').offset().top-window.visualViewport.height,behavior:'instant'});},100);
@@ -985,7 +1006,6 @@ $(window).on('beforeunload pagehide',()=>{ shortcut_to_cookie(); });
 $('#whiteboard-div').on('scroll',function(event){ auto_scroll_whiteboard = ( this.scrollHeight-this.scrollTop-this.clientHeight < 10 ? true:false ); });
 $('#pre-roll').on('scroll',function(event){ auto_scroll_pre_roll = ( this.scrollHeight-this.scrollTop-this.clientHeight < 10 ? true:false ); });
 $('#clear').on('click',function(){ if ( confirm('テイクを消去してよい？') == true ) { socket_send(8); } });
-$('#taker-name').on('change',function(){ taker_name = $(this).val(); if ( taker_name.length != 0 ) taker_name += ") "; });
 $('#screen-theme').on('hide.bs.dropdown',({clickEvent})=>{ if ( clickEvent?.target && $(clickEvent.target).hasClass('dropdown-item') ) { set_theme($(clickEvent.target).data('theme')); } });
 $('#screen-mode').on('hide.bs.dropdown',({clickEvent})=>{
 	if ( clickEvent?.target && $(clickEvent.target).hasClass('dropdown-item') ) {
@@ -1010,6 +1030,21 @@ $('#translate-lang').on('hide.bs.dropdown',({clickEvent})=>{
 	}
 });
 
+function sync_id_speaker() {
+	const i = id_speaker.at(-1);
+	$('#taker-color li.dropdown-item').removeClass('active');
+	$(`#taker-color li[data-color=${i}]`).addClass('active');
+	$('#taker-color button').css('color',speaker_colors[i]).text('話者'+i);
+	console.log(i);
+}
+
+$('#taker-color').on('hide.bs.dropdown',async ({clickEvent})=>{
+	if ( clickEvent?.target && $(clickEvent.target).hasClass('dropdown-item') ) {
+		id_speaker.pop(); id_speaker.push(parseInt($(clickEvent.target).data('color')));
+		sync_id_speaker();
+	}
+});
+
 $('#recognition-control').on('click',function(event){
 	switch ( $('#recognition-control').val() ) {
 		case '0' : { recognizer.start(); break; }
@@ -1017,6 +1052,7 @@ $('#recognition-control').on('click',function(event){
 		case '9' : { $('#recognition-engine').trigger('hide.bs.dropdown'); break; }
 	}
 });
+
 $('#recognition-engine').on('hide.bs.dropdown',async ({clickEvent})=>{
 	if ( clickEvent?.target && $(clickEvent.target).hasClass('dropdown-item') ) {
 		$('#recognition-engine li.text-bg-primary').removeClass('text-bg-primary');
@@ -1026,6 +1062,7 @@ $('#recognition-engine').on('hide.bs.dropdown',async ({clickEvent})=>{
 	await set_recognition_engine(x.data('engine'));
 	$('#recognition-engine button').text(x.text());
 });
+
 $('#recognition-lang').on('hide.bs.dropdown',({clickEvent})=>{
 	if ( clickEvent?.target && $(clickEvent.target).hasClass('dropdown-item') ) {
 		$('#recognition-lang li.text-bg-primary').removeClass('text-bg-primary');
@@ -1040,21 +1077,33 @@ $('#my-text').on('input',function(event){
 		let o = $('#my-text')[0];
 		if ( o.scrollHeight > o.clientHeight ) { $(o).height(textarea_height*Math.trunc(o.scrollHeight/textarea_height)); }
 		socket_send(0);
-	});
-
-$('#whiteboard-div').on('click','#whiteboard-table tr td',function(event){
-	if ( event.button == 0 && $(this).hasClass('text-warning') == false ) { // 編集中の行は無視する。
-		if ( my_text_index != -1 ) {
-			$('#my-text').val(my_text_previous);
-			socket_send(1);
-			my_text_previous = '';
-			$('#my-text').val('').height(textarea_height);
-		}
-		my_text_index = parseInt($(this).attr('name'));
-		my_text_previous = html_decode($(this).html());
-		$('#my-text').val(my_text_previous).focus().trigger('input');
-	}
 });
+
+$('#whiteboard-div')
+	.on('click','#whiteboard-table tr td',function(e){
+		let o = whiteboard[$(this).attr('name')];
+		if ( o.edit == 1 ) return; // 編集中の行は無視する。
+		if ( e.button == 0 ) {
+			if ( m_text_bk !== undefined ) {
+				$('#my-text').val(m_text_bk.text);
+				id_speaker.pop(); id_speaker.push(m_text_bk.id_speaker);
+				socket_send(1);
+				id_speaker.pop(); sync_id_speaker();
+				m_text_bk = undefined;
+				$('#my-text').val('').height(textarea_height);
+			}
+			m_text_bk = { index:o.i, text:o.text, id_speaker:o.id_speaker };
+			id_speaker.push(o.id_speaker); sync_id_speaker();
+			$('#my-text').val(o.text).focus().trigger('input');
+		}
+	})
+	.on('contextmenu','#whiteboard-table tr td',function(e){
+		e.preventDefault();
+		let o = whiteboard[$(this).attr('name')];
+		if ( o.edit == 1 ) return; // 編集中の行は無視する。
+		if ( e.button == 2 ) { socket_send(1,{index:o.i,text:o.text,id_speaker:id_speaker.at(-1)}); } // id_speaker のみ変更
+	})
+	.on('contextmenu','#whiteboard-table tr td',function(e){ e.preventDefault(); });
 
 $('#pre-roll').on('dblclick',function(event){
 	if ( event.button == 0 ) {
@@ -1086,20 +1135,25 @@ $(document).on('keydown',function(event){
 					uttr.text = $('#my-text').val();
 					speechSynthesis.speak(uttr);
 				}
+				if ( m_text_bk !== undefined ) {
+					// ホワイトボード修正の確定では id_speaker を戻す
+					id_speaker.pop(); sync_id_speaker();
+					m_text_bk = undefined;
+				}
 				$('#my-text').val('').prop('rows',1).height(textarea_height);
-				my_text_index = -1;
-				my_text_previous = '';
 			}
 			break;
 		case 'Escape' :
 			event.preventDefault();
-			if ( my_text_index != -1 ) {
-				$('#my-text').val(my_text_previous);
+			if ( m_text_bk !== undefined ) {
+				// ホワイトボード修正では変更なしで送信し、id_speaker を戻す
+				$('#my-text').val(m_text_bk.text);
+				id_speaker.pop(); id_speaker.push(m_text_bk.id_speaker);
 				socket_send(1);
-				my_text_previous = '';
+				id_speaker.pop(); sync_id_speaker();
+				m_text_bk = undefined;
 			}
 			$('#my-text').val('').height(textarea_height);
-			my_text_index = -1;
 			break;
 		case 'F1' : event.preventDefault(); append_input($('#key-1').val()); break;
 		case 'F2' : event.preventDefault(); append_input($('#key-2').val()); break;
@@ -1165,9 +1219,6 @@ $('#shortcut').on('hide.bs.dropdown',({clickEvent})=>{
 	}
 });
 
-$('#translate-lang').hide();
-$('#recognition-engine').hide();
-
 function pi_check_network() {
 	$.ajax("./pi-control.sh?job=status",{method:'get',async:true,dataType:'json',timeout:0})
 		.done((data)=>{
@@ -1179,7 +1230,19 @@ function pi_check_network() {
 		.fail(()=>{ alert("ラズパイとの通信エラーです"); })
 }
 
-if (use_voice_recognition()) {
+$('#translate-lang').hide();
+$('#recognition-engine').hide();
+
+if ( is_localhost() == true || location.protocol == 'https:' ) {
+	use_voice_recognition = true;
+	const label = await mic_monitor_t.get_device_label();
+	if ( label === undefined ) {
+		use_voice_recognition = false;
+		alert('マイクが見つからず音声認識を使えません');
+	}
+}
+
+if (use_voice_recognition) {
 	// ローカル音声認識確認
 	check_processlocally().then(async (c)=>{
 		if (c) {
