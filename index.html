@@ -2,7 +2,7 @@
 <html lang='ja'>
 <head>
 <meta charset="utf-8">
-<title>てくてくノート ver 2026-12-22</title>
+<title>てくてくノート ver 2026-12-25</title>
 <link href='./tools/bootstrap-5.3.0/css/bootstrap.min.css' rel='stylesheet'>
 <link rel='icon' href='./tekuteku.ico'>
 <meta name='viewport' content='width=device-width,initial-scale=1,shrink-to-fit=no,user-scalable=no'> <!-- user-scalable=no でスマホ入力での画面縮小を抑制できる -->
@@ -1240,7 +1240,13 @@ if ( is_localhost() == true || location.protocol == 'https:' ) {
 		use_voice_recognition = false;
 		alert('マイクが見つからず音声認識を使えません');
 	}
-	else navigator.mediaDevices.addEventListener("devicechange",()=> alert('マイク設定が変更されました。このページを再ロードして下さい。') );
+	else navigator.mediaDevices.addEventListener("devicechange",async ()=>{
+		const l = await mic_monitor_t.get_device_label();
+		if ( l !== label ) {
+			console.log(`devicechange ${label} -> ${l}`);
+			alert('マイク設定が変更されました。このページを再ロードして下さい。');
+		}
+	});
 }
 
 if (use_voice_recognition) {
